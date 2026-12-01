@@ -2,7 +2,7 @@
    Los permisos reales están en la base de datos (RLS). Aquí solo se decide qué botones mostrar. */
 'use strict';
 const CFG = window.HR_CONFIG || {};
-const APP_VERSION = '0.44.0';
+const APP_VERSION = '0.45.0';
 const TZ = 'America/Mexico_City';
 
 // ───────────────────────── utilidades ─────────────────────────
@@ -573,7 +573,7 @@ async function viewLista() {
   if (!LS.fecha) LS.fecha = todayMX();
   const g = groups.find((x) => x.id === LS.group);
   const [emps, day, desc, sinEq] = await Promise.all([
-    db('employees').select('id,nombre,apellido_paterno,apellido_materno,puesto,group_id,area_id,status,origen').eq('group_id', g.id).in('status', ['activo', 'alta_pendiente']).get(),
+    db('employees').select('id,nombre,apellido_paterno,apellido_materno,puesto,group_id,area_id,status,origen,fecha_ingreso').eq('group_id', g.id).in('status', ['activo', 'alta_pendiente']).get(),
     db('attendance_days').eq('group_id', g.id).eq('fecha', LS.fecha).get(),
     db('grupo_descansos').eq('group_id', g.id).gte('fecha', addDays(todayMX(), -1)).is('cancelado_at', 'null').order('fecha').get().catch(() => []),
     is('tl', 'supervisor', 'rh_general', 'rh_area', 'developer') ? rpc('sin_equipo').catch(() => []) : Promise.resolve([])
@@ -622,7 +622,25 @@ async function viewLista() {
     const fs = [...f1, ...f2];
     fs.forEach((f) => { const k = f.registro_id || f.attendance_id; arch[k] = (arch[k] || 0) + 1; });
   }
-  renderLista({ emps, recM, recT, fx, d, lockedDay, g, vac, retirados, rets, desc, pendAyer, cob, jor, arch, metrics, act, sinEq: (sinEq || []).filter((x) => x.area_id === g.area_id) }, groups);
+  // Aviso al TL: días de la quincena (hasta ayer) donde falta pasar lista de alguien del equipo
+  let diasPendientes = [];
+  if (ids.length && is('tl', 'supervisor', 'rh_general', 'rh_area', 'developer', 'nomina')) {
+    const hoy = todayMX();
+    const qini = Number(hoy.slice(8)) <= 15 ? hoy.slice(0, 8) + '01' : hoy.slice(0, 8) + '16';
+    const ayer = addDays(hoy, -1);
+    if (ayer >= qini) {
+      const periodAtt = await db('attendance').select('employee_id,fecha').in('employee_id', ids).eq('turno', 'manana').gte('fecha', qini).lte('fecha', ayer).get().catch(() => []);
+      const byDay = {};
+      periodAtt.forEach((a) => { (byDay[a.fecha] = byDay[a.fecha] || new Set()).add(a.employee_id); });
+      for (let dd = qini; dd <= ayer; dd = addDays(dd, 1)) {
+        const elig = emps.filter((e) => !e.fecha_ingreso || e.fecha_ingreso <= dd);
+        const marc = byDay[dd] || new Set();
+        const faltan = elig.filter((e) => !marc.has(e.id)).length;
+        if (elig.length && faltan > 0) diasPendientes.push({ fecha: dd, faltan, total: elig.length });
+      }
+    }
+  }
+  renderLista({ emps, recM, recT, fx, d, lockedDay, g, vac, retirados, rets, desc, pendAyer, cob, jor, arch, metrics, act, diasPendientes, sinEq: (sinEq || []).filter((x) => x.area_id === g.area_id) }, groups);
 }
 const canDescanso = (g) => is('developer') || (is('tl') && g.tl_id === S.me.id) || (is('rh_general', 'rh_area', 'supervisor') && S.myAreas.includes(g.area_id));
 async function descansoForm(g, desc, done) {
@@ -741,6 +759,7 @@ function renderLista(st, groups) {
   ${is('tl') && g.tl_id !== S.me.id ? `<div class="notice n-info" style="margin-bottom:10px"><b>Suplencia:</b> cubres el grupo de ${esc(g.tl_id ? profName(g.tl_id) : groupLabel(g))} por su día de descanso.</div>` : ''}
   ${(() => { const x = (st.desc || []).find((y) => y.fecha === LS.fecha); return x ? `<div class="notice n-info" style="margin-bottom:10px"><b>Día de descanso del líder.</b> ${x.tipo === 'suplente' ? 'Este día pasa lista ' + esc(x.suplente_id === S.me.id ? 'tú' : (x.suplente_nombre || profName(x.suplente_id))) + '.' : 'La lista de este día se pasa al día siguiente.'}</div>` : ''; })()}
   ${st.pendAyer ? `<div class="notice n-warn" style="margin-bottom:10px;display:flex;gap:8px;align-items:center;flex-wrap:wrap"><span class="grow">Tienes pendiente el pase de lista de <b>ayer</b> (tu día de descanso).</span><button type="button" class="btn sm" id="lf_ayer">Pasar lista de ayer</button></div>` : ''}
+  ${(st.diasPendientes || []).length ? `<div class="notice n-warn" style="margin-bottom:10px"><b>Te falta pasar lista de ${st.diasPendientes.length} día${st.diasPendientes.length === 1 ? '' : 's'} de esta quincena.</b> La nómina se cuenta sobre los 15 días: completa cada día para que a nadie le falte su registro.<div class="row" style="gap:6px;flex-wrap:wrap;margin-top:8px">${st.diasPendientes.map((x) => `<button type="button" class="btn sm" data-godia="${x.fecha}">${fmtDate(x.fecha)} · faltan ${x.faltan}/${x.total}</button>`).join('')}</div></div>` : ''}
   ${(st.sinEq || []).length && !g.es_bolsa ? `<div class="notice n-info" style="margin-bottom:10px;display:flex;gap:8px;align-items:center;flex-wrap:wrap"><span class="grow"><b>${st.sinEq.length} persona${st.sinEq.length === 1 ? '' : 's'} sin equipo</b> en ${esc(areaName(g.area_id))}: otro líder la${st.sinEq.length === 1 ? '' : 's'} sacó porque no era${st.sinEq.length === 1 ? '' : 'n'} de su equipo.</span><button type="button" class="btn sm" id="lf_sineq">Ver</button></div>` : ''}
   ${canDescanso(g) && !(is('tl') && g.tl_id !== S.me.id) ? '<div class="row" style="margin-bottom:10px;justify-content:flex-end"><button type="button" class="btn sm" id="lf_desc">Día de descanso / suplente</button></div>' : ''}
   ${lockedDay ? `<div class="notice n-warn" style="margin-bottom:10px">Nómina ya revisó este día (${fmtDateTime(d.reviewed_at)}). Para corregir, pídelo a Nómina.</div>` : ''}
@@ -766,6 +785,7 @@ function renderLista(st, groups) {
   if ($('#lf_sineq')) $('#lf_sineq').onclick = () => sinEquipoForm(st.sinEq, g, reload);
   if ($('#lf_cierre')) $('#lf_cierre').onclick = () => { LS.turno = 'tarde'; renderLista(st, groups); window.scrollTo(0, 0); };
   if ($('#lf_ayer')) $('#lf_ayer').onclick = () => { LS.fecha = addDays(todayMX(), -1); LS.turno = null; reload(); };
+  $$('[data-godia]').forEach((b) => b.onclick = () => { LS.fecha = b.dataset.godia; LS.turno = null; reload(); });
   $$('[data-turno]').forEach((b) => b.onclick = () => { if (LS.turno === b.dataset.turno) return; LS.turno = b.dataset.turno; renderLista(st, groups); });
   if ($('#allok')) $('#allok').onclick = async (ev) => {
     const pend = emps.filter((e) => !rec[e.id]); if (!pend.length) return;
@@ -5621,7 +5641,7 @@ const bancoDeClabe = (c) => BANCOS[clabeDigits(c).slice(0, 3)] || '';
 const NOM_PERC = [['chips', 'Pago de chips'], ['pendiente', 'Pendiente de pago'], ['com_admin', 'Comisión administrativo'], ['bono_referido', 'Bono de referido'],
   ['com_asesores', 'Comisión asesores'], ['com_lideres', 'Comisión líderes'], ['hrs_dobles', 'Horas dobles'], ['horas_extras', 'Horas extras']];
 const NOM_DED = [['otras_deducciones', 'Otras deducciones'], ['multas_disciplina', 'Multas por disciplina'], ['multas_retardo', 'Multas por retardo']];
-const NOM_AUTO = { salario_diario: 'Salario diario', dias_no_lab: 'Días no laborados', faltas: 'Faltas', festivo: 'Pago día festivo', prima_vacacional: 'Prima vacacional', ajuste_anterior: 'Ajuste quincena anterior', sin_lista: 'Días sin pase de lista', clabe: 'CLABE', banco: 'Banco', beneficiario: 'Beneficiario' };
+const NOM_AUTO = { salario_diario: 'Salario diario', dias_no_lab: 'Días no laborados', faltas: 'Faltas', medios_dias: 'Medios días (C4/Ab4)', festivo: 'Pago día festivo', prima_vacacional: 'Prima vacacional', ajuste_anterior: 'Ajuste quincena anterior', sin_lista: 'Días en blanco por revisar', clabe: 'CLABE', banco: 'Banco', beneficiario: 'Beneficiario' };
 const NS = { periodo: null, q: '', filtro: '', tab: null, sec: 'nomina' };
 const num = (n) => Number(n || 0);
 const r2 = (n) => Math.round((num(n) + Number.EPSILON) * 100) / 100;
@@ -5677,14 +5697,15 @@ function lineaAlertas(l) {
   if (!l.fecha_ingreso) a.push(['warn', 'sining', 'Sin fecha de ingreso en la app']);
   if (num(l.dias_no_lab)) a.push(['info', 'parcial', `${l.dias_no_lab} días no laborados (${l.fecha_baja ? 'baja ' + fmtDate(l.fecha_baja) : 'ingreso ' + fmtDate(l.fecha_ingreso)})`]);
   if (num(l.faltas) > 3) a.push(['warn', 'faltas', `${l.faltas} faltas en el periodo`]);
-  if (num(l.sin_lista)) a.push(['warn', 'sinlista', `${l.sin_lista} día${num(l.sin_lista) === 1 ? '' : 's'} sin pase de lista (no se paga${num(l.sin_lista) === 1 ? '' : 'n'})`]);
+  if (num(l.sin_lista)) a.push(['warn', 'sinlista', `${l.sin_lista} día${num(l.sin_lista) === 1 ? '' : 's'} en blanco por revisar (no descuenta; confirma si fue falta)`]);
+  if (num(l.medios_dias)) a.push(['warn', 'medios', `${l.medios_dias} medio${num(l.medios_dias) === 1 ? '' : 's'} día${num(l.medios_dias) === 1 ? '' : 's'} (C4/Ab4): −${money(l.medios_dias_monto)}`]);
   if (num(l.vacaciones_dias)) a.push(['info', 'vacaciones', `${l.vacaciones_dias} días de vacaciones`]);
   if (num(l.ajuste_anterior)) a.push(['warn', 'anterior', `Ajuste de la quincena anterior ${num(l.ajuste_anterior) > 0 ? '+' : '−'}${money(Math.abs(num(l.ajuste_anterior)))}`]);
   if ((l.ajustados || []).length) a.push(['info', 'ajuste', 'Ajustado a mano: ' + l.ajustados.map((k) => NOM_AUTO[k] || k).join(', ')]);
   if (num(l.neto) <= 0) a.push(['bad', 'neto', 'Neto en cero o negativo']);
   return a;
 }
-const ALERTA_FILTROS = [['sinlista', 'Sin pase de lista'], ['anterior', 'Ajuste de la quincena anterior'], ['sinsal', 'Sin salario'], ['sinclabe', 'Sin CLABE'], ['tercero', 'Cuenta de tercero'], ['sining', 'Sin fecha de ingreso'], ['parcial', 'Ingreso/baja en el periodo'], ['faltas', 'Más de 3 faltas'], ['ajuste', 'Ajustes manuales'], ['vacaciones', 'Con vacaciones'], ['neto', 'Neto en cero']];
+const ALERTA_FILTROS = [['sinlista', 'En blanco (por revisar)'], ['medios', 'Medios días'], ['anterior', 'Ajuste de la quincena anterior'], ['sinsal', 'Sin salario'], ['sinclabe', 'Sin CLABE'], ['tercero', 'Cuenta de tercero'], ['sining', 'Sin fecha de ingreso'], ['parcial', 'Ingreso/baja en el periodo'], ['faltas', 'Más de 3 faltas'], ['ajuste', 'Ajustes manuales'], ['vacaciones', 'Con vacaciones'], ['neto', 'Neto en cero']];
 const nivelBadge = { bad: 'b-bad', warn: 'b-warn', info: 'b-acc' };
 
 // ───── Pre-nómina al día: calendario de la quincena con lo devengado en tiempo real ─────
@@ -5737,8 +5758,8 @@ function calcAlDia(rows, ini, fin) {
       let m = sal * factor;
       if (pd.real) {
         if (fs.has(d) && !fest.has(d)) { m -= sal; ahorro += sal; faltasHoy++; pd.faltas.push(r.nombre); }
-        else if (!reg.has(d) && !fest.has(d) && !descanso.has(d) && r.group_id && (grpDias.get(r.group_id) || new Set()).has(d)) {   // sin pase de lista (su grupo sí pasó lista): no se paga todavía
-          pend += m; sinLista++; pd.sinLista.push(r.nombre); pd.pendiente += m; proy += m; return;
+        else if (!reg.has(d) && !fest.has(d) && !descanso.has(d) && r.group_id && (grpDias.get(r.group_id) || new Set()).has(d)) {   // en blanco (su grupo sí pasó lista): se paga, pero queda por revisar
+          pend += m; sinLista++; pd.sinLista.push(r.nombre); pd.pendiente += m;   // "por revisar" (informativo); el día se paga igual
         }
         diasTrans++;
         if (fest.has(d) && as.has(d)) { m += sal * 2; pd.festivoLab++; }
@@ -5782,7 +5803,7 @@ async function viewPrenominaDia() {
       </div>
       <div class="ad-kpis">
         <div><div class="eyebrow">Acumulado a hoy</div><div class="ad-big">${money(c.acumulado)}</div><div class="small muted">solo lo registrado en el pase de lista · ${c.porDia.filter((p) => p.real).length} de ${c.dias.length} días</div></div>
-        <div><div class="eyebrow">Sin pase de lista</div><div class="ad-big" style="color:var(--warn)">${money(c.pendiente)}</div><div class="small muted">${c.sinLista} día${c.sinLista === 1 ? '' : 's'}-persona sin registrar · no suman</div></div>
+        <div><div class="eyebrow">Por revisar (en blanco)</div><div class="ad-big" style="color:var(--warn)">${money(c.pendiente)}</div><div class="small muted">${c.sinLista} día${c.sinLista === 1 ? '' : 's'}-persona en blanco · se pagan, confirma si fue falta</div></div>
         <div><div class="eyebrow">Proyección al cierre</div><div class="ad-big" style="color:var(--muted)">${money(c.proyeccion)}</div><div class="small muted">si nadie falta más · sin los pendientes de lista</div></div>
         <div><div class="eyebrow">Descontado por faltas</div><div class="ad-big" style="color:var(--bad)">${money(c.ahorro)}</div><div class="small muted">${c.faltas} falta${c.faltas === 1 ? '' : 's'} a hoy</div></div>
       </div>
@@ -5935,7 +5956,7 @@ async function viewPrenominaGuia() {
     const sinLista = [...porGrupo].filter(([g, o]) => g && !o.reg).map(([g]) => (S.groups.find((x) => x.id === g) || {}).name || 'Grupo');
     if (sinLista.length && !c.porDia.find((x) => x.d === hoy)?.descanso) recs.push(['warn', `<b>Hoy aún no pasan lista ${sinLista.length} grupo${sinLista.length === 1 ? '' : 's'}:</b> ${esc(sinLista.slice(0, 6).join(', '))}${sinLista.length > 6 ? '…' : ''}`]);
   }
-  if (c.sinLista) recs.push(['warn', `<b>${c.sinLista} día${c.sinLista === 1 ? '' : 's'}-persona sin pase de lista</b> (${money(c.pendiente)}): no se pagan si no se registran antes del corte.`]);
+  if (c.sinLista) recs.push(['warn', `<b>${c.sinLista} día${c.sinLista === 1 ? '' : 's'}-persona en blanco</b> (${money(c.pendiente)}): se pagan, pero revísalos y marca los que hayan sido falta antes del corte.`]);
   if (malos.length) recs.push(['bad', `<b>${malos.length} persona${malos.length === 1 ? '' : 's'}</b> sin salario, sin CLABE o con neto en cero. <button type="button" class="btn sm" data-pf="pago">Ver</button>`]);
   if (bajasQ.length) recs.push(['info', `<b>${bajasQ.length} baja${bajasQ.length === 1 ? '' : 's'} en la quincena:</b> se les pagan los días trabajados y su finiquito.${finBad.length ? ` <b style="color:var(--bad)">${finBad.length} finiquito${finBad.length === 1 ? '' : 's'} por revisar.</b>` : ''} <button type="button" class="btn sm" id="pg_bajas2">Ver</button>`]);
   if (cambios.length) recs.push(['info', `<b>${cambios.length} persona${cambios.length === 1 ? '' : 's'}</b> cobra${cambios.length === 1 ? '' : 'n'} muy distinto a la quincena anterior. <button type="button" class="btn sm" data-pf="variacion">Ver</button>`]);
