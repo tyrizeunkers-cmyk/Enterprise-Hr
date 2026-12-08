@@ -2,7 +2,7 @@
    Los permisos reales están en la base de datos (RLS). Aquí solo se decide qué botones mostrar. */
 'use strict';
 const CFG = window.HR_CONFIG || {};
-const APP_VERSION = '0.45.0';
+const APP_VERSION = '0.46.0';
 const TZ = 'America/Mexico_City';
 
 // ───────────────────────── utilidades ─────────────────────────
@@ -393,7 +393,7 @@ const VIEWS = {
   lista: { label: 'Pase de lista', short: 'Lista', ic: '✓', grupo: 'Operación', roles: ['developer', 'nomina', 'rh_general', 'rh_area', 'supervisor', 'tl'], render: () => viewLista() },
   personal: { label: 'Personal', ic: '👥', grupo: 'Personal', roles: ['developer', 'director', 'nomina', 'rh_general', 'rh_area', 'supervisor', 'tl'], render: () => viewPersonal() },
   casos: { label: 'Casos', ic: '⚑', grupo: 'Operación', roles: ['developer', 'director', 'rh_general', 'rh_area', 'supervisor', 'tl'], render: () => viewCasos() },
-  reclutamiento: { label: 'Reclutamiento', short: 'Reclut.', ic: '＋', grupo: 'Personal', roles: ['developer', 'director', 'rh_general', 'rh_area', 'supervisor'], render: () => viewReclutamiento() },
+  reclutamiento: { label: 'Reclutamiento (histórico)', short: 'Reclut.', ic: '＋', grupo: 'Histórico', roles: ['developer', 'rh_general'], render: () => viewReclutamiento() },
   documentos: { label: 'Documentos', short: 'Docs', ic: '📄', grupo: 'Personal', roles: ['developer', 'director', 'nomina', 'rh_general', 'rh_area', 'supervisor', 'tl'], render: () => viewDocumentos() },
   asistencia: { label: 'Asistencia', ic: '▦', grupo: 'Operación', roles: ['developer', 'director', 'nomina', 'rh_general', 'rh_area', 'supervisor'], render: () => viewAsistencia() },
   chat: { label: 'Mensajes', short: 'Chat', ic: '💬', grupo: 'Comunicación', roles: ['developer', 'director', 'nomina', 'rh_general', 'rh_area', 'supervisor', 'tl'], render: () => viewChat() },
@@ -902,9 +902,100 @@ function addPersonForm(g, onDone) {
       toast('Agregada · RH debe completar su alta'); onDone && onDone();
     } }] });
 }
+// ── Alta directa por el líder: queda Activo de inmediato en su propio equipo ──
+const miEquipoTL = () => S.groups.find((x) => x.tl_id === S.me.id && x.active && !x.es_bolsa && x.tipo === 'agentes');
+const puestoDefArea = (areaId) => areaName(areaId) === 'Cobranza' ? 'Ejecutivo de cobranza' : areaName(areaId) === 'Marketing' ? 'Asesor de marketing' : '';
+function altaLiderIndividualForm(onDone) {
+  const g = miEquipoTL();
+  if (!g) return toast('No tienes un equipo asignado', true);
+  const f = [
+    { k: 'nombre', label: 'Nombre(s)', req: true },
+    { k: 'apellido_paterno', label: 'Apellido paterno', req: true },
+    { k: 'apellido_materno', label: 'Apellido materno' },
+    { k: 'puesto', label: 'Puesto', val: puestoDefArea(g.area_id) },
+    { k: 'num_empleado', label: 'Número de empleado' },
+    { k: 'salario_mensual', label: 'Sueldo mensual (MXN)', type: 'number', val: '8500', req: true, hint: 'Predeterminado $8,500. Cámbialo si corresponde otro.' }
+  ];
+  modal({
+    title: `Alta individual · ${groupLabel(g)}`,
+    body: `<div class="notice n-info">Queda <b>Activo</b> de inmediato y asignado a tu equipo. RH completa su expediente después.</div>${fieldsHtml(f)}
+      <label class="row" style="gap:8px;align-items:flex-start;background:var(--warn-t);border:1px solid #E7CE8F;border-radius:10px;padding:10px 12px;margin-top:2px;cursor:pointer" id="conf_wrap">
+        <input type="checkbox" id="conf_sal" style="margin-top:2px;width:18px;height:18px;flex-shrink:0">
+        <span class="small" style="color:#5C3D00">Confirmo que el sueldo mensual indicado es correcto y corresponde al trabajador que estoy registrando.</span></label>`,
+    actions: [{ label: 'Cancelar' }, { label: 'Registrar como Activo', cls: 'primary', run: async ({ el }) => {
+      const v = readFields(el, f);
+      if (!$('#conf_sal', el).checked) throw new Error('Marca la confirmación del sueldo antes de registrar.');
+      const sal = Number(v.salario_mensual);
+      if (!(sal > 0)) throw new Error('El sueldo mensual debe ser mayor a 0.');
+      await rpc('alta_lider_individual', { p_nombre: v.nombre, p_paterno: v.apellido_paterno, p_materno: v.apellido_materno || '', p_puesto: v.puesto || '', p_num: v.num_empleado || '', p_salario_mensual: sal });
+      toast(`${v.nombre} ${v.apellido_paterno} registrado como Activo en ${groupLabel(g)}`);
+      onDone && onDone();
+    } }]
+  });
+}
+function altaLiderMasivaForm(onDone) {
+  const g = miEquipoTL();
+  if (!g) return toast('No tienes un equipo asignado', true);
+  const puestoDef = puestoDefArea(g.area_id);
+  const newRow = () => ({ nombre: '', paterno: '', materno: '', num: '', sal: '8500' });
+  let rows = [newRow(), newRow(), newRow()];
+  const bodyEl = document.createElement('div');
+  bodyEl.innerHTML = `<div class="notice n-info">Todos quedan <b>Activos</b> y asignados a <b>${esc(groupLabel(g))}</b>. Solo se registran las filas completas (nombre, apellido paterno y sueldo); las demás quedan para corregir.</div>
+    <div style="overflow-x:auto;margin-top:10px"><table class="tbl"><thead><tr><th>Nombre(s)</th><th>Ap. paterno</th><th>Ap. materno</th><th>Número</th><th>Sueldo</th><th></th></tr></thead><tbody id="mlb"></tbody></table></div>
+    <div class="row" style="margin-top:10px"><button type="button" class="btn sm" id="mlAdd">+ Agregar fila</button><span class="small muted grow" id="mlHint" style="text-align:right"></span></div>`;
+  const m = modal({ title: `Alta masiva · ${groupLabel(g)}`, wide: true, body: bodyEl, actions: [
+    { label: 'Cancelar' },
+    { label: 'Registrar', cls: 'primary', run: async ({ el }) => {
+      sync();
+      const llena = (r) => r.nombre.trim() || r.paterno.trim() || r.num.trim();
+      const completa = (r) => r.nombre.trim() && r.paterno.trim() && Number(r.sal) > 0;
+      const intended = rows.filter(llena);
+      const valid = intended.filter(completa);
+      const incompletas = intended.filter((r) => !completa(r));
+      if (!valid.length) throw new Error('Completa al menos una fila: nombre, apellido paterno y sueldo (mayor a 0).');
+      const payload = valid.map((r) => ({ nombre: r.nombre.trim(), paterno: r.paterno.trim(), materno: r.materno.trim(), puesto: puestoDef, num: r.num.trim(), salario_mensual: Number(r.sal) }));
+      const res = await rpc('alta_lider_masiva', { p_rows: payload });
+      const okN = res.filter((x) => x.ok).length; const bad = res.filter((x) => !x.ok);
+      const okSet = new Set(res.filter((x) => x.ok).map((x) => valid[x.idx]));
+      rows = rows.filter((r) => !okSet.has(r)); if (!rows.length) rows.push(newRow());
+      const pend = incompletas.length + bad.length;
+      toast(`${okN} registrado${okN === 1 ? '' : 's'}${pend ? ` · ${pend} por corregir` : ''}`, pend > 0);
+      onDone && onDone();
+      if (pend) {
+        render();
+        const msgs = bad.map((b) => `${b.nombre || 'fila'}: ${b.error}`);
+        if (incompletas.length) msgs.push(`${incompletas.length} fila(s) incompletas: falta nombre, apellido paterno o sueldo`);
+        showErr(el, new Error('Pendientes por corregir — ' + msgs.join(' · ')));
+        return false;
+      }
+    } }
+  ] });
+  const tb = $('#mlb', m.el);
+  function sync() {
+    $$('#mlb tr', m.el).forEach((tr, i) => {
+      if (!rows[i]) return;
+      rows[i].nombre = $('[data-k="nombre"]', tr).value; rows[i].paterno = $('[data-k="paterno"]', tr).value;
+      rows[i].materno = $('[data-k="materno"]', tr).value; rows[i].num = $('[data-k="num"]', tr).value;
+      rows[i].sal = $('[data-k="sal"]', tr).value;
+    });
+  }
+  function render() {
+    tb.innerHTML = rows.map((r, i) => `<tr>
+      <td><input class="inp" data-k="nombre" data-i="${i}" value="${esc(r.nombre)}" style="min-width:120px"></td>
+      <td><input class="inp" data-k="paterno" data-i="${i}" value="${esc(r.paterno)}" style="min-width:110px"></td>
+      <td><input class="inp" data-k="materno" data-i="${i}" value="${esc(r.materno)}" style="min-width:110px"></td>
+      <td><input class="inp" data-k="num" data-i="${i}" value="${esc(r.num)}" style="min-width:90px;font-family:var(--mono)"></td>
+      <td><input class="inp" data-k="sal" data-i="${i}" type="number" step="0.01" inputmode="decimal" value="${esc(r.sal)}" style="width:100px"></td>
+      <td><button type="button" class="btn sm danger" data-del="${i}" title="Quitar fila" aria-label="Quitar fila">×</button></td></tr>`).join('');
+    $$('#mlb [data-del]', m.el).forEach((b) => b.onclick = () => { sync(); rows.splice(Number(b.dataset.del), 1); if (!rows.length) rows.push(newRow()); render(); });
+    $('#mlHint', m.el).textContent = `${rows.length} fila${rows.length === 1 ? '' : 's'}`;
+  }
+  $('#mlAdd', m.el).onclick = () => { sync(); rows.push(newRow()); render(); };
+  render();
+}
 const HOJA_REQ = [['curp', 'CURP'], ['rfc', 'RFC'], ['nss', 'NSS'], ['fecha_nacimiento', 'fecha de nacimiento'], ['domicilio', 'domicilio'], ['telefono', 'teléfono']];
 const faltaHoja = (p) => HOJA_REQ.filter(([k]) => !String((p && p[k]) ?? '').trim()).map(([, l]) => l).join(', ');
-const pendBadge = (e) => e.status === 'alta_pendiente' ? `<span class="badge b-warn">${e.origen === 'lider' ? 'Agregado por líder · falta alta' : 'Alta pendiente'}</span>${e.datos_pendientes ? ' <span class="badge b-bad">Datos pendientes</span>' : ''}` : '';
+const pendBadge = (e) => (is('tl') || e.status !== 'alta_pendiente') ? '' : `<span class="badge b-warn">${e.origen === 'lider' ? 'Agregado por líder · falta alta' : 'Alta pendiente'}</span>${e.datos_pendientes ? ' <span class="badge b-bad">Datos pendientes</span>' : ''}`;
 function personCard(e, r, faltas, locked, morning, vac, retiro, pm) {
   const lockedOrig = locked;
   if (vac) locked = true;   // vacaciones aprobadas por RH: el día queda fijo
@@ -1476,7 +1567,7 @@ async function viewPersonal() {
   const statusOpts = [['activo', 'Activos'], ['alta_pendiente', 'Altas pendientes'], ['baja', 'Bajas'], ['', 'Todos']].filter(([k]) => !k || counts[k] || k === 'activo' || PS.status === k);
   v.innerHTML = `
   <div class="pagehead"><div><h1>Personal</h1><div class="muted small">${counts.activo} activos${counts.alta_pendiente ? ` · <b style="color:var(--warn)">${counts.alta_pendiente} altas pendientes</b>` : ''}</div></div>
-    <div class="row" style="gap:6px">${is('developer', 'director', 'rh_general', 'rh_area') ? '<button class="btn" id="repAB">Reporte altas / bajas</button>' : ''}${canRequest ? '<button class="btn" id="bandDatos">Datos pendientes</button>' : ''}${canRequest ? `<button class="btn primary" id="newEmp">${is('developer') ? '+ Nuevo ingreso' : '+ Solicitar alta'}</button>` : ''}</div></div>
+    <div class="row" style="gap:6px">${is('developer', 'director', 'rh_general', 'rh_area') ? '<button class="btn" id="repAB">Reporte altas / bajas</button>' : ''}${canRequest ? '<button class="btn" id="bandDatos">Datos pendientes</button>' : ''}${canRequest ? `<button class="btn primary" id="newEmp">${is('developer') ? '+ Nuevo ingreso' : '+ Solicitar alta'}</button>` : ''}${is('tl') ? '<button class="btn" id="altaMasLider">+ Alta masiva</button><button class="btn primary" id="altaIndLider">+ Alta individual</button>' : ''}</div></div>
   ${retiros.length ? `<div class="card pad" style="margin-bottom:12px;border-color:var(--warn)"><div class="eyebrow" style="margin-bottom:6px;color:var(--warn)">Retiros de lista solicitados (${retiros.length})${is('developer') ? ' · aplica la baja' : ''}</div><div class="list">${retiros.map((x) => { const e = emps.find((y) => y.id === x.employee_id);
     return `<button type="button" class="item" data-ret="${x.id}"><span class="grow"><span class="nm">${esc(e ? fullName(e) : 'Persona')}</span><br><span class="small muted">${e ? esc(areaName(e.area_id)) + ' · ' + esc(groupName(e.group_id)) + ' · ' : ''}último día ${fmtDate(x.ultimo_dia)} · ${esc(x.motivo)} · pidió ${esc(profName(x.solicitado_by))}</span></span><span class="badge b-warn">Pendiente</span></button>`; }).join('')}</div></div>` : ''}
   ${cambios.length ? `<div class="card pad" style="margin-bottom:12px;border-color:var(--accent)"><div class="eyebrow" style="margin-bottom:6px;color:var(--accent)">Cambios de equipo solicitados (${cambios.length})${is('developer', 'rh_general', 'rh_area') ? ' · acepta o rechaza' : ' · esperando a RH'}</div><div class="list">${cambios.map((x) => { const e = emps.find((y) => y.id === x.employee_id); const de = S.groups.find((g) => g.id === x.de_group), a = S.groups.find((g) => g.id === x.a_group);
@@ -1499,7 +1590,7 @@ async function viewPersonal() {
       && (!q || norm(fullName(e) + ' ' + (e.num_empleado || '') + ' ' + (e.puesto || '')).includes(q)));
     $('#plist').innerHTML = rows.length ? rows.slice(0, 400).map((e) => `<button type="button" class="item" data-id="${e.id}">
         <span class="grow"><span class="nm">${esc(fullName(e))}</span><br><span class="small muted">${e.num_empleado ? esc(e.num_empleado) + ' · ' : ''}${esc(e.puesto || 'Sin puesto')} · ${esc(areaName(e.area_id))} · ${esc(groupName(e.group_id))}</span></span>
-        ${e.origen === 'lider' && e.status === 'alta_pendiente' ? '<span class="badge b-acc">Agregado por líder</span>' : ''}${e.datos_pendientes && ['activo', 'alta_pendiente'].includes(e.status) ? '<span class="badge b-bad">Datos pendientes</span>' : ''}${faltasBadge(fx[e.id])} ${PS.status !== e.status || !PS.status ? statusBadge(e.status) : (e.status === 'alta_pendiente' ? statusBadge(e.status) : '')}${e.status === 'baja' && is('developer') ? `<span role="button" tabindex="0" class="btn sm" data-react="${e.id}">Reactivar</span>` : ''}</button>`).join('')
+        ${!is('tl') && e.origen === 'lider' && e.status === 'alta_pendiente' ? '<span class="badge b-acc">Agregado por líder</span>' : ''}${!is('tl') && e.datos_pendientes && ['activo', 'alta_pendiente'].includes(e.status) ? '<span class="badge b-bad">Datos pendientes</span>' : ''}${faltasBadge(fx[e.id])} ${PS.status !== e.status || !PS.status ? statusBadge(e.status) : (e.status === 'alta_pendiente' ? statusBadge(e.status) : '')}${e.status === 'baja' && is('developer') ? `<span role="button" tabindex="0" class="btn sm" data-react="${e.id}">Reactivar</span>` : ''}</button>`).join('')
       + (rows.length > 400 ? `<div class="muted small">Mostrando 400 de ${rows.length}. Usa el buscador.</div>` : '')
       : '<div class="card empty">Sin resultados</div>';
     $$('#plist .item').forEach((b) => b.onclick = () => openEmployee(b.dataset.id, fx));
@@ -1513,6 +1604,8 @@ async function viewPersonal() {
   if ($('#p_sg')) $('#p_sg').onclick = () => { PS.group = 'none'; PS.status = ''; PS.area = ''; viewPersonal(); };
   $$('[data-sgp]').forEach((a) => a.onclick = (ev) => { ev.preventDefault(); openEmployee(a.dataset.sgp, fx); });
   if ($('#newEmp')) $('#newEmp').onclick = () => altaForm();
+  if ($('#altaIndLider')) $('#altaIndLider').onclick = () => altaLiderIndividualForm(() => viewPersonal());
+  if ($('#altaMasLider')) $('#altaMasLider').onclick = () => altaLiderMasivaForm(() => viewPersonal());
   if ($('#repAB')) $('#repAB').onclick = () => reporteAltasBajas();
   $$('[data-cea]').forEach((b) => b.onclick = async () => { b.disabled = true; try { await rpc('cambio_equipo_resolver', { p_id: b.dataset.cea, p_aprobar: true, p_nota: null }); toast('Cambio aceptado'); await loadCatalogs(); viewPersonal(); } catch (e) { toast(e.message, true); b.disabled = false; } });
   $$('[data-cer]').forEach((b) => b.onclick = () => { const f = [{ k: 'nota', label: 'Motivo del rechazo', type: 'textarea', req: true, full: true }];
