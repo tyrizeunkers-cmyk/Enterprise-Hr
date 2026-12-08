@@ -2,7 +2,7 @@
    Los permisos reales están en la base de datos (RLS). Aquí solo se decide qué botones mostrar. */
 'use strict';
 const CFG = window.HR_CONFIG || {};
-const APP_VERSION = '0.46.0';
+const APP_VERSION = '0.47.0';
 const TZ = 'America/Mexico_City';
 
 // ───────────────────────── utilidades ─────────────────────────
@@ -395,6 +395,7 @@ const VIEWS = {
   casos: { label: 'Casos', ic: '⚑', grupo: 'Operación', roles: ['developer', 'director', 'rh_general', 'rh_area', 'supervisor', 'tl'], render: () => viewCasos() },
   reclutamiento: { label: 'Reclutamiento (histórico)', short: 'Reclut.', ic: '＋', grupo: 'Histórico', roles: ['developer', 'rh_general'], render: () => viewReclutamiento() },
   documentos: { label: 'Documentos', short: 'Docs', ic: '📄', grupo: 'Personal', roles: ['developer', 'director', 'nomina', 'rh_general', 'rh_area', 'supervisor', 'tl'], render: () => viewDocumentos() },
+  control_bajas: { label: 'Control de Bajas', short: 'Bajas', ic: '⇩', grupo: 'Bajas', roles: ['developer', 'director', 'nomina', 'rh_general', 'rh_area'], render: () => viewControlBajas() },
   asistencia: { label: 'Asistencia', ic: '▦', grupo: 'Operación', roles: ['developer', 'director', 'nomina', 'rh_general', 'rh_area', 'supervisor'], render: () => viewAsistencia() },
   chat: { label: 'Mensajes', short: 'Chat', ic: '💬', grupo: 'Comunicación', roles: ['developer', 'director', 'nomina', 'rh_general', 'rh_area', 'supervisor', 'tl'], render: () => viewChat() },
   prenomina: { label: 'Pre-nómina', short: 'Nómina', ic: '$', grupo: 'Nómina', roles: ['developer', 'director', 'nomina'], render: () => viewPrenomina() },
@@ -992,6 +993,101 @@ function altaLiderMasivaForm(onDone) {
   }
   $('#mlAdd', m.el).onclick = () => { sync(); rows.push(newRow()); render(); };
   render();
+}
+// ───────────────────────── Control de Bajas (solo RH) ─────────────────────────
+const CBM = { q: 'q1', area: '', estado: '', _rows: [], _fl: [] };
+const CB_EST = { solicitud: ['Solicitud pendiente', 'b-warn'], realizada: ['Baja realizada', 'b-ok'], rechazada: ['Rechazada', 'b-bad'] };
+const CB_DP = { elaborado: ['Elaborado', 'b-ok'], pendiente: ['Pendiente', 'b-warn'] };
+const CB_PG = { pagado: ['Pagado', 'b-ok'], pendiente: ['Pendiente', 'b-warn'] };
+const cbBadge = (m, k) => { const x = m[k] || ['—', 'b-mut']; return `<span class="badge ${x[1]}">${x[0]}</span>`; };
+const cbQuincena = (f) => { if (!f) return false; const d = +String(f).slice(8, 10); return CBM.q === 'all' ? true : (CBM.q === 'q1' ? d <= 15 : d >= 16); };
+async function viewControlBajas() {
+  const v = $('#view');
+  v.innerHTML = `<div class="pagehead"><div><h1>Control de Bajas</h1><div class="muted small">Corte del módulo: 01/dic/2026</div></div></div><div class="card empty">Cargando…</div>`;
+  try { CBM._rows = (await rpc('control_bajas_lista', { p_desde: '2026-12-01' })) || []; cbDraw(); }
+  catch (e) { v.innerHTML = `<div class="pagehead"><div><h1>Control de Bajas</h1></div></div><div class="notice n-bad">${esc(e.message)}</div>`; }
+}
+function cbDraw() {
+  const rows = CBM._rows;
+  const base = rows.filter((r) => cbQuincena(r.f_solicitud));
+  const fl = base.filter((r) => (!CBM.area || r.area === CBM.area) && (!CBM.estado || r.estado === CBM.estado));
+  CBM._fl = fl;
+  const cnt = (f) => base.filter(f).length;
+  const tile = (n, lbl, col) => `<div style="background:var(--card);border:1px solid var(--line);border-radius:11px;padding:12px"><b style="display:block;font-size:24px;font-family:var(--mono);color:${col || 'var(--ink)'}">${n}</b><span style="font-size:11px;color:var(--muted)">${lbl}</span></div>`;
+  $('#view').innerHTML = `
+  <div class="pagehead"><div><h1>Control de Bajas</h1><div class="muted small">Corte del módulo: <b>01/dic/2026</b> · no incluye bajas anteriores</div></div></div>
+  <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:10px">
+    ${tile(base.length, 'Solicitudes de baja')}
+    ${tile(cnt((r) => r.estado === 'solicitud'), 'Pendientes de resolver', 'var(--warn)')}
+    ${tile(cnt((r) => r.estado === 'realizada'), 'Bajas realizadas', 'var(--ok)')}
+    ${tile(cnt((r) => r.estado !== 'rechazada' && r.doc_baja === 'pendiente'), 'Docs de baja pendientes', 'var(--warn)')}
+    ${tile(cnt((r) => r.estado !== 'rechazada' && r.finiquito === 'pendiente'), 'Finiquitos pendientes', 'var(--warn)')}
+    ${tile(cnt((r) => r.finiquito === 'elaborado' && r.pago === 'pendiente'), 'Pagos pendientes', 'var(--bad)')}
+  </div>
+  <div class="card pad" style="display:flex;flex-direction:column;gap:10px;margin-top:14px">
+    <div class="row">
+      <div class="seg">${[['q1', '1.ª quincena'], ['q2', '2.ª quincena'], ['all', 'Todas']].map(([k, l]) => `<button data-cbq="${k}" class="${CBM.q === k ? 'on' : ''}">${l}</button>`).join('')}</div>
+      <select class="inp" id="cbArea"><option value="">Todas las áreas</option>${[...new Set(rows.map((r) => r.area).filter(Boolean))].map((a) => `<option${CBM.area === a ? ' selected' : ''}>${esc(a)}</option>`).join('')}</select>
+      <select class="inp" id="cbEstado"><option value="">Todos los estados</option>${Object.keys(CB_EST).map((k) => `<option value="${k}"${CBM.estado === k ? ' selected' : ''}>${CB_EST[k][0]}</option>`).join('')}</select>
+      <span class="small muted grow" style="text-align:right">${fl.length} registro${fl.length === 1 ? '' : 's'}</span>
+    </div>
+    <div style="overflow-x:auto"><table class="tbl" style="min-width:860px"><thead><tr><th>Trabajador</th><th>Número</th><th>Área</th><th>Líder</th><th>Motivo</th><th>Solicitud</th><th>Baja efectiva</th><th>Doc. baja</th><th>Finiquito</th><th>Pago</th><th></th></tr></thead><tbody>
+      ${fl.length ? fl.map((r, i) => `<tr><td><b>${esc(r.nombre)}</b></td><td class="mono">${esc(r.num || '—')}</td><td>${esc(r.area || '—')}</td><td>${esc(r.lider || '—')}</td><td>${esc(r.motivo || '—')}</td><td>${r.f_solicitud ? fmtDate(String(r.f_solicitud).slice(0, 10)) : '—'}</td><td>${r.fecha_baja ? fmtDate(r.fecha_baja) : (r.ultimo_dia ? fmtDate(r.ultimo_dia) : '—')}</td><td>${cbBadge(CB_DP, r.doc_baja)}</td><td>${cbBadge(CB_DP, r.finiquito)}</td><td>${cbBadge(CB_PG, r.pago)}</td><td><button class="btn sm" data-cbf="${i}">Ver</button></td></tr>`).join('') : `<tr><td colspan="11" style="text-align:center;color:var(--muted);padding:20px">Sin bajas en este periodo${CBM.q === 'q2' ? ' (la 2.ª quincena aún no inicia)' : ''}.</td></tr>`}
+    </tbody></table></div>
+  </div>
+  <div class="card pad" style="margin-top:12px"><div class="eyebrow" style="margin-bottom:10px">Resumen de la quincena</div>
+    <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:10px">
+      ${tile(cnt((r) => r.estado === 'realizada'), 'Personas dadas de baja', 'var(--ok)')}
+      ${tile(cnt((r) => r.estado === 'solicitud'), 'Solicitudes pendientes', 'var(--warn)')}
+      ${tile(cnt((r) => r.finiquito === 'elaborado'), 'Finiquitos elaborados', 'var(--ok)')}
+      ${tile(cnt((r) => r.finiquito === 'elaborado' && r.pago === 'pendiente'), 'Finiquitos por pagar', 'var(--bad)')}
+    </div>
+    <p class="small muted" style="margin:10px 0 0">Los pendientes de una quincena siguen apareciendo al consultar su periodo; no se cierran solos al cambiar de quincena.</p>
+  </div>`;
+  $$('[data-cbq]').forEach((b) => b.onclick = () => { CBM.q = b.dataset.cbq; cbDraw(); });
+  $('#cbArea').onchange = (e) => { CBM.area = e.target.value; cbDraw(); };
+  $('#cbEstado').onchange = (e) => { CBM.estado = e.target.value; cbDraw(); };
+  $$('[data-cbf]').forEach((b) => b.onclick = () => cbFicha(CBM._fl[+b.dataset.cbf]));
+}
+function cbFicha(r) {
+  if (!r) return;
+  const fEfec = r.fecha_baja || r.ultimo_dia;
+  const body = `
+    <div class="row">${cbBadge(CB_EST, r.estado)} <span class="badge b-mut">Laboral: ${esc(r.estado_laboral || '—')}</span></div>
+    <div class="kv" style="margin-top:12px">
+      <span>Nombre</span><span>${esc(r.nombre)}</span><span>Número</span><span>${esc(r.num || '—')}</span>
+      <span>CURP</span><span>${esc(r.curp || '—')}</span><span>Área</span><span>${esc(r.area || '—')}</span>
+      <span>Puesto</span><span>${esc(r.puesto || '—')}</span><span>Líder</span><span>${esc(r.lider || '—')}</span>
+      <span>Ingreso</span><span>${r.fecha_ingreso ? fmtDate(r.fecha_ingreso) + ' · ' + antiguedad(r.fecha_ingreso, fEfec || undefined) : '—'}</span>
+      <span>Sueldo</span><span>${r.sueldo ? money(r.sueldo) + '/mes' : '—'}</span>
+      <span>Motivo</span><span>${esc(r.motivo || '—')}</span>
+      <span>Solicitó</span><span>${esc(r.solicito || '—')}${r.f_solicitud ? ' · ' + fmtDate(String(r.f_solicitud).slice(0, 10)) : ''}</span>
+      <span>Resolvió</span><span>${r.resolvio ? esc(r.resolvio) + (r.f_resuelto ? ' · ' + fmtDate(String(r.f_resuelto).slice(0, 10)) : '') : '—'}</span>
+      <span>Fecha efectiva</span><span>${fEfec ? fmtDate(fEfec) : '—'}</span>
+    </div>
+    <div style="margin-top:14px"><div class="eyebrow" style="margin-bottom:8px">Finiquito y pago</div>
+      <div class="kv"><span>Documento de finiquito</span><span>${cbBadge(CB_DP, r.finiquito)}</span><span>Estado del pago</span><span>${cbBadge(CB_PG, r.pago)}</span>${r.pago === 'pagado' ? `<span>Confirmado por</span><span>${esc(r.pagado_por || 'RH')}${r.pagado_at ? ' · ' + fmtDateTime(r.pagado_at) : ''}</span>` : ''}</div>
+      <div id="cbPagoBox" style="margin-top:10px"></div>
+    </div>`;
+  const m = modal({ title: 'Ficha de baja · ' + r.nombre, body, actions: [{ label: 'Cerrar' }] });
+  const box = $('#cbPagoBox', m.el);
+  if (r.finiquito !== 'elaborado') { box.innerHTML = '<div class="notice n-warn">El finiquito debe estar elaborado antes de confirmar el pago.</div>'; }
+  else if (r.pago === 'pendiente') {
+    box.innerHTML = `<label class="row" style="gap:8px;align-items:flex-start;background:var(--warn-t);border:1px solid #E7CE8F;border-radius:10px;padding:10px 12px;cursor:pointer"><input type="checkbox" id="cbConf" style="width:18px;height:18px;margin-top:2px"><span class="small" style="color:#5C3D00">Confirmo que el finiquito de este trabajador ya fue pagado.</span></label>`;
+    $('#cbConf', box).onchange = async function () {
+      if (!this.checked) return; this.disabled = true;
+      try { await rpc('finiquito_pago_marcar', { p_id: r.finiquito_id, p_pagado: true, p_motivo: null }); toast('Pago confirmado'); m.close(); viewControlBajas(); }
+      catch (e) { toast(e.message, true); this.disabled = false; this.checked = false; }
+    };
+  } else {
+    box.innerHTML = `<div class="notice" style="background:var(--ok-t);color:#145C38">Pago confirmado por ${esc(r.pagado_por || 'RH')}${r.pagado_at ? ' el ' + fmtDateTime(r.pagado_at) : ''}. <a href="#" id="cbCorr">Corregir</a></div>`;
+    $('#cbCorr', box).onclick = (e) => {
+      e.preventDefault();
+      const f = [{ k: 'motivo', label: 'Motivo de la corrección', type: 'textarea', req: true, full: true }];
+      modal({ title: 'Corregir estado de pago', body: '<div class="notice n-warn">Marcarás el finiquito como pendiente de pago. Se registra quién hizo el cambio y el motivo.</div>' + fieldsHtml(f),
+        actions: [{ label: 'Cancelar' }, { label: 'Guardar corrección', cls: 'danger solid', run: async ({ el }) => { const vv = readFields(el, f); await rpc('finiquito_pago_marcar', { p_id: r.finiquito_id, p_pagado: false, p_motivo: vv.motivo }); toast('Pago marcado como pendiente · corrección registrada'); m.close(); viewControlBajas(); } }] });
+    };
+  }
 }
 const HOJA_REQ = [['curp', 'CURP'], ['rfc', 'RFC'], ['nss', 'NSS'], ['fecha_nacimiento', 'fecha de nacimiento'], ['domicilio', 'domicilio'], ['telefono', 'teléfono']];
 const faltaHoja = (p) => HOJA_REQ.filter(([k]) => !String((p && p[k]) ?? '').trim()).map(([, l]) => l).join(', ');
