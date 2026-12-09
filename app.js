@@ -2,7 +2,7 @@
    Los permisos reales están en la base de datos (RLS). Aquí solo se decide qué botones mostrar. */
 'use strict';
 const CFG = window.HR_CONFIG || {};
-const APP_VERSION = '0.47.0';
+const APP_VERSION = '0.48.0';
 const TZ = 'America/Mexico_City';
 
 // ───────────────────────── utilidades ─────────────────────────
@@ -3838,14 +3838,16 @@ function requestForm({ employee, tipo, fecha, existing, onDone }) {
         : { k: 'x_destino_txt', label: 'Equipo o líder propuesto (opcional)', full: true, hint: `Equipo de origen: ${groupName(employee.group_id)}` }]; })(),
     baja: []
   }[t] || []) : [];
+  const motivoBaja = (!isEdit && !riesgo && t === 'baja') ? [{ k: 'motivo_baja', label: 'Motivo reportado', type: 'select', req: true, options: [['', 'Elegir motivo…'], ['Renuncia voluntaria', 'Renuncia voluntaria'], ['Despido', 'Despido'], ['Abandono de trabajo', 'Abandono de trabajo']] }] : [];
   const fb = fileBox('evid_req');
   const m = modal({
     title: `${label} · ${fullName(employee)}`, wide: true,
     body: `<div class="notice ${riesgo ? 'n-bad' : 'n-info'}">${riesgo ? 'Incidencia de riesgo: va directo a Daniel y Supervisión no la ve.' : isEdit ? 'Daniel la regresó con un comentario: complétala y reenvíala.' : 'La solicitud va directo a Daniel. Tú reportas hechos; la decisión la toma Daniel.'}</div>
       ${t === 'baja' && !riesgo ? '<div class="notice n-warn" style="margin-top:8px">Es una <b>solicitud</b>: la persona sigue activa y en tu lista hasta que Daniel la revise y autorice. No se da de baja sola.</div>' : ''}
-      ${extra.length ? fieldsHtml(extra) : ''}${fieldsHtml(f.slice(0, 2))}${fb.html}${fieldsHtml(f.slice(2))}${isEdit ? fieldsHtml([{ k: 'comentario', label: 'Qué corregiste', full: true }]) : ''}`,
+      ${motivoBaja.length ? fieldsHtml(motivoBaja) + '<div class="notice n-warn" style="margin:-2px 0 2px">El motivo queda como <b>reportado</b>: RH revisa la evidencia antes de resolver; no es una causal legal automática ni ejecuta la rescisión.</div>' : ''}${extra.length ? fieldsHtml(extra) : ''}${fieldsHtml(f.slice(0, 2))}${fb.html}${fieldsHtml(f.slice(2))}${isEdit ? fieldsHtml([{ k: 'comentario', label: 'Qué corregiste', full: true }]) : ''}`,
     actions: [{ label: 'Cancelar' }, { label: isEdit ? 'Reenviar a Daniel' : riesgo ? 'Enviar a Daniel' : 'Enviar solicitud', cls: riesgo ? 'danger solid' : 'primary', run: async ({ el, btn }) => {
       const v = readFields(el, f);
+      if (motivoBaja.length) { const mv = readFields(el, motivoBaja); v.razon = 'Motivo reportado: ' + mv.motivo_baja + '\n\n' + v.razon; }
       if (extra.length) {
         const xv = readFields(el, extra);
         const partes = [xv.x_conducta && 'Conducta a revisar: ' + xv.x_conducta, xv.x_incumplimiento && 'Incumplimiento: ' + xv.x_incumplimiento,
@@ -3903,50 +3905,98 @@ function caseForm({ employee, fecha, existing, onDone }) {
   return m;
 }
 
-const CS = { tab: 'pend', q: '', cases: null, empById: null };
+const CS = { tab: 'por_atender', q: '', cases: null, empById: null, docByCase: {}, fArea: '', fEquipo: '', fMes: '', fQuin: '', fTipo: '', fAtn: '', fDoc: '' };
+const CASO_DOCST = { generado: ['Documento generado', 'b-acc'], entregado: ['Entregado · pend. firma', 'b-warn'], firmado: ['Firma recibida', 'b-ok'], negativa: ['Negativa de firma', 'b-bad'], pendiente: ['Documento pendiente', 'b-warn'], ninguno: ['Sin documento', 'b-mut'], cerrado: ['Caso cerrado', 'b-mut'] };
+function caseDocKey(c) {
+  if (c.status === 'cerrado') return 'cerrado';
+  const ds = (CS.docByCase || {})[c.id] || []; const have = (s) => ds.some((d) => d.estado === s);
+  if (have('firmado')) return 'firmado';
+  if (have('negativa')) return 'negativa';
+  if (have('con_lider')) return 'entregado';
+  if (have('emitido')) return 'generado';
+  if (c.status === 'decidido' && CASE_DOC[c.decision]) return 'pendiente';
+  return 'ninguno';
+}
+const caseDocBadge = (c) => { const x = CASO_DOCST[caseDocKey(c)]; return `<span class="badge ${x[1]}">${x[0]}</span>`; };
+function casoBandeja(c) {
+  if (c.status === 'cerrado') return 'cerrados';
+  const k = caseDocKey(c);
+  if (c.status === 'decidido' && (k === 'entregado' || k === 'generado' || k === 'pendiente')) return 'en_espera';
+  return 'por_atender';
+}
+const casoTipoKey = (c) => c.riesgo_tipo ? 'riesgo' : (c.solicitud_lider || (c.kind === 'grave' ? 'riesgo' : 'incidencia'));
 // Carga los datos del módulo UNA sola vez (al entrar o tras una acción que cambie datos).
 // Buscar y cambiar de pestaña ya no vuelven a consultar: solo re-filtran en memoria y re-pintan la lista.
 async function viewCasos() {
   if (S.view === 'expediente' && EXP.id) return viewExpediente(EXP.id);
   // Opt 4: solo las columnas que usan el listado, la búsqueda, los filtros y pendingForMe (no las 31 de la tabla).
   const [cases, emps] = await Promise.all([
-    db('cases').select('id,folio,employee_id,area_id,status,kind,created_by,created_at,fecha_hechos,fecha_fin,hechos,solicitud_lider,riesgo_tipo').order('created_at', false).limit(500).get(),
+    db('cases').select('id,folio,employee_id,area_id,group_id,status,kind,decision,created_by,created_at,fecha_hechos,fecha_fin,hechos,solicitud_lider,riesgo_tipo').order('created_at', false).limit(500).get(),
     db('employees').select('id,nombre,apellido_paterno,apellido_materno,num_empleado,area_id,group_id,status,puesto,fecha_ingreso').get()
   ]);
   CS.cases = cases; CS.empById = Object.fromEntries(emps.map((e) => [e.id, e]));
+  // Estado documental por caso: documentos de los casos abiertos (los cerrados no lo necesitan)
+  CS.docByCase = {};
+  const openIds = cases.filter((c) => c.status !== 'cerrado').map((c) => c.id);
+  if (openIds.length) { try { const docs = await db('documents').select('case_id,estado').in('case_id', openIds).get(); docs.forEach((d) => { (CS.docByCase[d.case_id] = CS.docByCase[d.case_id] || []).push(d); }); } catch { /* sin permiso o sin conexión: se muestra sin documento */ } }
   renderCasos();
 }
 // Opt 1 y 2: arma la pantalla desde memoria (CS.cases / CS.empById). No consulta al servidor.
 function renderCasos() {
   const v = $('#view'); if (!v) return;
-  const pend = (CS.cases || []).filter(pendingForMe);
-  const open = (CS.cases || []).filter((c) => c.status !== 'cerrado');
-  v.innerHTML = `<div class="pagehead"><div><h1>Casos</h1><div class="muted small">${pend.length} pendientes para ti · ${open.length} abiertos</div></div></div>
-    <div class="card pad" style="display:flex;flex-direction:column;gap:10px;margin-bottom:12px">
-      <div class="seg" role="group" aria-label="Filtro"><button type="button" data-ct="pend" class="${CS.tab === 'pend' ? 'on' : ''}">Pendientes para mí (${pend.length})</button><button type="button" data-ct="open" class="${CS.tab === 'open' ? 'on' : ''}">Abiertos</button><button type="button" data-ct="all" class="${CS.tab === 'all' ? 'on' : ''}">Todos</button></div>
+  const cases = CS.cases || [];
+  const byB = { por_atender: 0, en_espera: 0, cerrados: 0, todos: cases.length };
+  cases.forEach((c) => { byB[casoBandeja(c)]++; });
+  const pend = cases.filter(pendingForMe);
+  const areas = visibleAreas();
+  const equipos = [...new Set(cases.map((c) => c.group_id).filter(Boolean))];
+  const meses = [...new Set(cases.map((c) => String(c.created_at).slice(0, 7)))].sort().reverse();
+  const MES = ['', 'ene', 'feb', 'mar', 'abr', 'may', 'jun', 'jul', 'ago', 'sep', 'oct', 'nov', 'dic'];
+  const mesLbl = (m) => MES[+m.slice(5, 7)] + ' ' + m.slice(0, 4);
+  const selF = (k, ph, opts) => `<select class="inp" id="${k}" style="min-height:38px"><option value="">${ph}</option>${opts.map((o) => `<option value="${esc(o[0])}"${CS[k] === o[0] ? ' selected' : ''}>${esc(o[1])}</option>`).join('')}</select>`;
+  const bdef = [['por_atender', 'Por atender'], ['en_espera', 'En espera'], ['cerrados', 'Cerrados'], ['todos', 'Todos']];
+  const bc = 'display:flex;flex-direction:column;gap:2px;border:1px solid var(--line2);background:#fff;border-radius:11px;padding:9px 16px;cursor:pointer;min-width:112px';
+  v.innerHTML = `<div class="pagehead"><div><h1>Casos</h1><div class="muted small">${byB.por_atender} por atender · ${byB.en_espera} en espera de firma · ${byB.cerrados} cerrados</div></div></div>
+    <div class="row" style="gap:8px">${bdef.map(([k, l]) => `<button type="button" data-ct="${k}" style="${bc}${CS.tab === k ? ';border-color:var(--accent);background:var(--accent-t)' : ''}"><b style="font-size:21px;font-family:var(--mono);line-height:1">${byB[k]}</b><span class="small" style="font-weight:600;color:${CS.tab === k ? 'var(--accent-d)' : 'var(--muted)'}">${l}</span></button>`).join('')}</div>
+    <div class="card pad" style="display:flex;flex-direction:column;gap:10px;margin:12px 0">
+      <div class="row">
+        ${areas.length > 1 ? selF('fArea', 'Todas las áreas', areas.map((a) => [a.id, a.name])) : ''}
+        ${equipos.length > 1 ? selF('fEquipo', 'Todos los equipos', equipos.map((g) => [g, groupName(g)])) : ''}
+        ${selF('fMes', 'Todos los meses', meses.map((m) => [m, mesLbl(m)]))}
+        ${selF('fQuin', 'Todas las quincenas', [['q1', '1.ª quincena'], ['q2', '2.ª quincena']])}
+        ${selF('fTipo', 'Todos los tipos', [['acta', 'Acta administrativa'], ['carta', 'Carta de advertencia'], ['cambio_equipo', 'Cambio de equipo'], ['baja', 'Baja'], ['riesgo', 'Riesgo'], ['incidencia', 'Incidencia']])}
+        ${selF('fAtn', 'Estado de atención', Object.keys(CASE_ST).map((k) => [k, CASE_ST[k][0]]))}
+        ${selF('fDoc', 'Estado documental', ['generado', 'entregado', 'firmado', 'negativa', 'pendiente', 'ninguno'].map((k) => [k, CASO_DOCST[k][0]]))}
+      </div>
       <input class="inp" id="cq" type="search" placeholder="Buscar por nombre, folio o hechos" value="${esc(CS.q)}" aria-label="Buscar casos">
     </div>
-    <div class="list" id="clist"></div>`;
-  $$('[data-ct]').forEach((b) => b.onclick = () => { CS.tab = b.dataset.ct; $$('[data-ct]').forEach((x) => x.classList.toggle('on', x === b)); paintCasos(); });
-  // Opt 1: filtra en memoria por cada carácter; re-pinta solo la lista, así el cuadro de búsqueda conserva foco y cursor.
+    <div id="clist"></div>`;
+  $$('[data-ct]').forEach((b) => b.onclick = () => { CS.tab = b.dataset.ct; renderCasos(); });
+  ['fArea', 'fEquipo', 'fMes', 'fQuin', 'fTipo', 'fAtn', 'fDoc'].forEach((k) => { const el = $('#' + k); if (el) el.onchange = () => { CS[k] = el.value; paintCasos(); }; });
   $('#cq').oninput = (e) => { CS.q = e.target.value; paintCasos(); };
   paintCasos();
   updateCaseBadge(pend.length);
 }
-// Re-pinta solo la lista (#clist) aplicando la pestaña y la búsqueda sobre los datos ya cargados. Cero consultas.
+// Re-pinta solo la lista (#clist) aplicando bandeja, filtros y búsqueda sobre los datos ya cargados. Cero consultas.
 function paintCasos() {
   const cl = $('#clist'); if (!cl) return;
   const empById = CS.empById || {};
-  const pend = (CS.cases || []).filter(pendingForMe);
-  const open = (CS.cases || []).filter((c) => c.status !== 'cerrado');
-  const list = CS.tab === 'pend' ? pend : CS.tab === 'open' ? open : (CS.cases || []);
   const q = norm(CS.q);
-  const rows = list.filter((c) => !q || norm(fullName(empById[c.employee_id]) + ' ' + c.folio + ' ' + c.hechos).includes(q));
-  cl.innerHTML = rows.length ? rows.map((c) => { const e = empById[c.employee_id]; return `<button type="button" class="item" data-case="${c.id}">
-      <span class="mono small muted" style="width:44px">#${c.folio}</span>
-      <span class="grow"><span class="nm">${esc(fullName(e))}</span> <span class="badge ${c.kind === 'grave' ? 'b-bad' : 'b-acc'}">${esc(caseType(c))}</span><br><span class="small muted">${esc(areaName(c.area_id))} · ${caseDates(c)} · ${esc(c.hechos.slice(0, 80))}</span></span>
-      ${caseBadge(c.status)}</button>`; }).join('') : `<div class="card empty">${CS.tab === 'pend' ? 'No tienes casos pendientes.' : 'Sin casos.'}</div>`;
-  // Opt 3: pasa el caso ya cargado del listado para evitar una tanda de red al abrirlo.
+  const rows = (CS.cases || []).filter((c) => {
+    if (CS.tab !== 'todos' && casoBandeja(c) !== CS.tab) return false;
+    if (CS.fArea && c.area_id !== CS.fArea) return false;
+    if (CS.fEquipo && c.group_id !== CS.fEquipo) return false;
+    if (CS.fMes && String(c.created_at).slice(0, 7) !== CS.fMes) return false;
+    if (CS.fQuin && (+String(c.created_at).slice(8, 10) <= 15 ? 'q1' : 'q2') !== CS.fQuin) return false;
+    if (CS.fTipo && casoTipoKey(c) !== CS.fTipo) return false;
+    if (CS.fAtn && c.status !== CS.fAtn) return false;
+    if (CS.fDoc && caseDocKey(c) !== CS.fDoc) return false;
+    if (q && !norm(fullName(empById[c.employee_id]) + ' ' + c.folio + ' ' + (c.hechos || '')).includes(q)) return false;
+    return true;
+  });
+  cl.innerHTML = rows.length
+    ? `<div style="overflow-x:auto"><table class="tbl" style="min-width:820px"><thead><tr><th>Folio</th><th>Trabajador</th><th>Tipo</th><th>Área · Equipo</th><th>Fecha</th><th>Atención</th><th>Documento</th></tr></thead><tbody>${rows.map((c) => { const e = empById[c.employee_id]; return `<tr data-case="${c.id}" style="cursor:pointer"><td class="mono small">#${c.folio}</td><td><b>${esc(fullName(e))}</b></td><td class="small">${esc(caseType(c))}</td><td class="small">${esc(areaName(c.area_id))}<br><span class="muted">${esc(groupName(c.group_id))}</span></td><td class="small">${caseDates(c)}</td><td>${caseBadge(c.status)}</td><td>${caseDocBadge(c)}</td></tr>`; }).join('')}</tbody></table></div>`
+    : `<div class="card empty">Sin casos en esta bandeja con esos filtros.</div>`;
   $$('[data-case]', cl).forEach((b) => b.onclick = () => openCase(b.dataset.case, (CS.cases || []).find((x) => x.id === b.dataset.case)));
 }
 function updateCaseBadge(n) {
