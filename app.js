@@ -854,7 +854,7 @@ function cambioEquipoForm(e, done) {
   if (!opts.length) return toast('No hay otro equipo en su área', true);
   const f = [{ k: 'grupo', label: 'Pasar al equipo', type: 'select', req: true, options: opts.map((g) => [g.id, groupLabel(g) + (g.tl_id ? ' — ' + profName(g.tl_id) : '')]) },
     { k: 'motivo', label: 'Motivo', type: 'textarea', req: true, full: true }];
-  modal({ title: 'Solicitar cambio de equipo · ' + fullName(e), body: `<div class="notice n-info">Ahora está en <b>${esc(groupName(e.group_id))}</b>. El cambio se aplica cuando RH lo acepte.</div>${fieldsHtml(f)}`,
+  modal({ title: 'Solicitar cambio de equipo · ' + fullName(e), body: `<div class="notice n-info">Ahora está en <b>${esc(groupName(e.group_id))}</b>. El cambio se aplica cuando RH lo acepte. El día efectivo del cambio aparecerá como <b>CE</b> en el reporte de asistencia; conserva el historial de equipos anteriores.</div>${fieldsHtml(f)}`,
     actions: [{ label: 'Cancelar' }, { label: 'Enviar a RH', cls: 'primary', run: async ({ el }) => { const v = readFields(el, f); await rpc('cambio_equipo_solicitar', { p_emp: e.id, p_group: v.grupo, p_motivo: v.motivo }); toast('Solicitud enviada a RH'); done && done(); } }] });
 }
 function sinEquipoForm(rows, g, done) {
@@ -883,7 +883,7 @@ function addPersonForm(g, onDone) {
     { k: 'fecha_ingreso', label: 'Fecha en que empezó', type: 'date', req: true, val: LS.fecha || todayMX(), max: todayMX() }
   ];
   modal({ title: `Agregar a ${groupLabel(g)} · ${areaName(g.area_id)}`,
-    body: `<div class="notice n-info">Úsalo solo si la persona ya está trabajando y RH no la ha dado de alta. Queda como <b>Alta pendiente</b>: RH completa sus datos y Daniel confirma el alta. Mientras tanto puedes pasarle lista.</div>${fieldsHtml(f)}<div id="ap_dup"></div>`,
+    body: `<div class="notice n-info">Úsalo solo si la persona ya está trabajando y RH no la ha dado de alta. Queda como <b>Alta pendiente</b>: RH completa sus datos y Daniel confirma el alta. Mientras tanto puedes pasarle lista.</div><div class="notice n-warn"><b>Nuevo ingreso:</b> la fecha debe ser su <b>primer día de capacitación</b>; ese día aparecerá como <b>NI</b> en el reporte de asistencia.</div>${fieldsHtml(f)}<div id="ap_dup"></div>`,
     actions: [{ label: 'Cancelar' }, { label: 'Agregar a mi lista', cls: 'primary', run: async ({ el }) => {
       const v = readFields(el, f);
       if (v.fecha_ingreso > todayMX()) throw new Error('La fecha no puede ser futura.');
@@ -1703,7 +1703,7 @@ async function viewPersonal() {
   if ($('#altaIndLider')) $('#altaIndLider').onclick = () => altaLiderIndividualForm(() => viewPersonal());
   if ($('#altaMasLider')) $('#altaMasLider').onclick = () => altaLiderMasivaForm(() => viewPersonal());
   if ($('#repAB')) $('#repAB').onclick = () => reporteAltasBajas();
-  $$('[data-cea]').forEach((b) => b.onclick = async () => { b.disabled = true; try { await rpc('cambio_equipo_resolver', { p_id: b.dataset.cea, p_aprobar: true, p_nota: null }); toast('Cambio aceptado'); await loadCatalogs(); viewPersonal(); } catch (e) { toast(e.message, true); b.disabled = false; } });
+  $$('[data-cea]').forEach((b) => b.onclick = async () => { b.disabled = true; try { await rpc('cambio_equipo_resolver', { p_id: b.dataset.cea, p_aprobar: true, p_nota: null }); toast('Cambio aceptado · el día del cambio aparecerá como CE en el reporte de asistencia'); await loadCatalogs(); viewPersonal(); } catch (e) { toast(e.message, true); b.disabled = false; } });
   $$('[data-cer]').forEach((b) => b.onclick = () => { const f = [{ k: 'nota', label: 'Motivo del rechazo', type: 'textarea', req: true, full: true }];
     modal({ title: 'Rechazar cambio de equipo', body: fieldsHtml(f), actions: [{ label: 'Cancelar' }, { label: 'Rechazar', cls: 'danger solid', run: async ({ el }) => { const v = readFields(el, f); await rpc('cambio_equipo_resolver', { p_id: b.dataset.cer, p_aprobar: false, p_nota: v.nota }); toast('Solicitud rechazada'); viewPersonal(); } }] }); });
   if ($('#bandDatos')) $('#bandDatos').onclick = () => bandejaDatos().catch((er) => toast(er.message, true));
@@ -2107,6 +2107,11 @@ const EXP_TABS = {
   }
 };
 
+// Sección 15: la fecha de ingreso no puede ser posterior al primer pase de lista de la persona
+async function chkIngresoPrevio(empId, fecha) {
+  const prev = await db('attendance').select('fecha').eq('employee_id', empId).order('fecha').get().catch(() => []);
+  if (prev.length && prev[0].fecha < fecha) throw new Error(`Hay asistencias registradas antes de la fecha de ingreso (${fmtDate(prev[0].fecha)}). Corrige la fecha para que el NI quede en su primer día.`);
+}
 async function aceptarAlta(e) {
   let avisoDatos = '';
   const dev = is('developer');
@@ -2130,15 +2135,17 @@ async function aceptarAlta(e) {
     : `<div class="notice n-warn"><b>Documentos sin firmar:</b> ${esc(sinFirma.join(', '))}. Súbelos firmados desde su expediente (pestaña Documentos) para poder aceptar el alta. Si es urgente, Daniel puede aceptarla sin documentos.</div>`;
   return new Promise((resolve) => modal({
     title: 'Aceptar alta · ' + fullName(e), onClose: () => resolve(),
-    body: avisoDatos + avisoDocs + `<div class="notice n-info">Al aceptar, ${esc(fullName(e))} queda activo y aparece en el pase de lista de su grupo.</div>` + fieldsHtml(fields),
+    body: avisoDatos + avisoDocs + `<div class="notice n-info">Al aceptar, ${esc(fullName(e))} queda activo y aparece en el pase de lista de su grupo.</div><div class="notice n-warn">Esta persona es <b>NUEVO INGRESO</b>. Registra su fecha de ingreso desde el <b>PRIMER DÍA DE CAPACITACIÓN</b>; ese día aparecerá como <b>NI</b> en el reporte de asistencia. No puede ser posterior a su primer pase de lista.</div>` + fieldsHtml(fields),
     actions: [{ label: 'Cancelar' },
       ...(sinFirma.length && dev ? [{ label: 'Aceptar sin documentos', run: async ({ el }) => {
         const v = readFields(el, fields);
+        await chkIngresoPrevio(e.id, v.fecha_ingreso);
         await rpc('alta_sin_documentos', { p_emp: e.id, p_num: v.num_empleado, p_fecha: v.fecha_ingreso, p_grupo: v.group_id || null });
         toast('Alta aceptada · documentos pendientes de firma'); viewPersonal();
       } }] : []),
       { label: 'Aceptar alta', cls: 'primary', run: async ({ el }) => {
       const v = readFields(el, fields);
+      await chkIngresoPrevio(e.id, v.fecha_ingreso);
       await mustUpdate(db('employees').eq('id', e.id).update({ status: 'activo', num_empleado: v.num_empleado, fecha_ingreso: v.fecha_ingreso, group_id: v.group_id }));
       toast('Alta aceptada'); viewPersonal();
     } }]
@@ -2995,6 +3002,146 @@ function dpdHoja(D, grupos, days, periodoTxt) {
     vacio: !filas.length
   };
 }
+// ───── Formato oficial RH (ORDEN): DÍA POR DÍA endurecido — fórmula COUNTIF, NI/CE en celda, nunca vacío (REV) ─────
+const DPD_SIG = {
+  'A': ['Asistió sin incidencias', 'Cuenta 1 día'],
+  'A / R': ['Asistió con retardo', 'Cuenta 1 día'],
+  'A / SA': ['Asistió con salida anticipada', 'Cuenta 1 día'],
+  'A / P': ['Asistió con permiso durante la jornada', 'Cuenta 1 día'],
+  'A / I': ['Asistió con inactividad', 'Cuenta 1 día'],
+  'A / DC': ['Asistió con desconexión', 'Cuenta 1 día'],
+  'A / OI': ['Asistió con otra incidencia', 'Cuenta 1 día'],
+  'P': ['Permiso sin asistencia', 'No se cuenta'],
+  'I': ['Inactividad sin asistencia', 'No se cuenta'],
+  'F': ['Falta confirmada', 'No se cuenta'],
+  'C8': ['Falta de día completo con justificante', 'No se cuenta'],
+  'Ab8': ['Falta de día completo sin justificante', 'No se cuenta'],
+  'C4': ['Medio día de ausencia con justificante', 'Cuenta 0.5 día'],
+  'Ab4': ['Medio día de ausencia sin justificante', 'Cuenta 0.5 día'],
+  'D': ['Descanso', 'No se cuenta'],
+  'V': ['Vacaciones aprobadas', 'No se cuenta'],
+  'NI': ['Nuevo ingreso: su primer día, contando desde la capacitación (va junto al código del día, ej. A / NI)', 'Informativo'],
+  'CE': ['Cambio de equipo: día en que pasó a otro equipo (va junto al código del día, ej. CE / A)', 'Informativo; se cuenta según el código que lo acompaña'],
+  '—': ['Día anterior al ingreso (no laboraba)', 'No se cuenta'],
+  'REV': ['Registro incompleto, revisar', 'No se cuenta hasta corregir']
+};
+// Estilo por código (reutiliza los rellenos del motor + CE morado y REV advertencia). NI y CE prevalecen.
+const dpdStyleRH = (c) => !c ? XS.codeRevW : /NI/.test(c) ? XS.codeV : /CE/.test(c) ? XS.codeCE : c === 'REV' ? XS.codeRevW
+  : c === 'D' ? XS.codeD : /^(F|C8|Ab8)$/.test(c) ? XS.codeF : /^(C4|Ab4)$/.test(c) ? XS.codeR : XS.code;
+// Valor de días trabajados (debe coincidir con lo que calcula la fórmula COUNTIF)
+const dpdDiaVal = (c) => (/^A( \/|$)/.test(c) || /^CE \/ A( \/|$)/.test(c)) ? 1 : (/^(C4|Ab4)$/.test(c) || /^CE \/ (C4|Ab4)$/.test(c)) ? 0.5 : 0;
+// Fórmula COUNTIF con rango dinámico (sección 11 de la orden)
+function dpdFormula(r, firstCol, lastCol) {
+  const R = `${firstCol}${r}:${lastCol}${r}`;
+  return `COUNTIF(${R},"A")+COUNTIF(${R},"A /*")+COUNTIF(${R},"CE / A")+COUNTIF(${R},"CE / A /*")+(COUNTIF(${R},"C4")+COUNTIF(${R},"Ab4")+COUNTIF(${R},"CE / C4")+COUNTIF(${R},"CE / Ab4"))/2`;
+}
+// Grupo de la persona al cierre del periodo (último pase del periodo; si no, su grupo asignado)
+function dpdCierre(D, e, days) {
+  const r = D.rec[e.id] || {};
+  for (let i = days.length - 1; i >= 0; i--) { const a = r[days[i]] && (r[days[i]].m || r[days[i]].t); if (a && a.group_id) return a.group_id; }
+  return e.group_id || null;
+}
+// Cambios de equipo efectivos dentro del periodo: {dias:Set, trans:[{d,from,to}]}
+function dpdCambiosEq(D, e, days) {
+  const r = D.rec[e.id] || {}, dias = new Set(), trans = []; let prev = null;
+  for (const d of days) { const a = r[d] && (r[d].m || r[d].t); if (!a || !a.group_id) continue; if (prev && a.group_id !== prev) { dias.add(d); trans.push({ d, from: prev, to: a.group_id }); } prev = a.group_id; }
+  return { dias, trans };
+}
+// Hoja DÍA POR DÍA (formato oficial RH). grupos = ámbito visible; days = fechas del periodo (se recortan a hoy).
+function dpdHojaRH(D, grupos, days, meta) {
+  const hoy = todayMX();
+  const dias = days.filter((d) => d <= hoy);
+  const enCurso = dias.length < days.length;
+  if (!dias.length) return { vacio: true, enCurso: true };
+  const gIds = new Set(grupos.map((g) => g.id)), gBy = Object.fromEntries(S.groups.map((g) => [g.id, g]));
+  const lideres = new Set(S.groups.filter((g) => g.tl_id).map((g) => g.tl_id));   // nadie que dirija un equipo va como agente
+  const filas = [], cambiosNota = [], ingresosNota = [], revList = [], sinIngreso = [];
+  for (const e of D.emps) {
+    if (lideres.has(e.id)) continue;         // sección 18.2: los líderes no aparecen como agentes
+    const r = D.rec[e.id] || {};
+    const regs = dias.map((d) => r[d] && (r[d].m || r[d].t)).filter(Boolean);
+    const labora = dias.some((d) => ldLabora(e, d));
+    if (!regs.length && !labora) continue;
+    let gid = dpdCierre(D, e, dias);
+    if (!gid || !gIds.has(gid)) continue;   // fuera del ámbito consultado
+    const g = gBy[gid]; if (!g || sinLista(g.area_id) || g.tipo === 'lideres') continue;   // no Administrativos ni equipos de líderes
+    const ce = dpdCambiosEq(D, e, dias);
+    const cods = dias.map((d) => {
+      let c = dpdCodigo(D, e, d, hoy);
+      if (c === 'BAJA' || c === '') c = 'REV';       // nunca vacío
+      if (ce.dias.has(d)) c = 'CE / ' + c;            // marca el día del cambio
+      if (/REV/.test(c)) revList.push([fullName(e), d]);
+      return c;
+    });
+    if (!e.fecha_ingreso) sinIngreso.push(fullName(e));
+    filas.push({ e, g, eqTxt: `${groupLabel(g)} · Líder: ${ldLider(g)}`, area: areaName(g.area_id), cods });
+    // notas dinámicas
+    if (e.fecha_ingreso && e.fecha_ingreso >= dias[0] && e.fecha_ingreso <= dias[dias.length - 1]) ingresosNota.push(`${fullName(e)}: ingresó a capacitación el ${fmtDate(e.fecha_ingreso).slice(0, 5)}`);
+    ce.trans.forEach((t) => { const og = gBy[t.from]; cambiosNota.push(`${fullName(e)}: de ${og ? groupLabel(og) : 'otro equipo'} a ${groupLabel(g)} el ${fmtDate(t.d).slice(0, 5)}`); });
+  }
+  if (!filas.length) return { vacio: true, enCurso };
+  filas.sort((a, b) => a.eqTxt.localeCompare(b.eqTxt, 'es') || sortName(a.e, b.e));
+  const nCol = 3 + dias.length + 1, last = colL(nCol - 1);
+  const firstDayCol = colL(3), lastDayCol = colL(3 + dias.length - 1);
+  const rows = [
+    [{ v: meta.titulo, s: XS.title }],
+    [{ v: DPD_CLAVES_ORDEN, s: XS.wrap }],
+    [{ v: 'Área', s: XS.head }, { v: 'Equipo · Líder', s: XS.head }, { v: 'Nombre del empleado', s: XS.head }, ...dias.map((d) => ({ v: dayLabel(d), s: XS.head })), { v: 'Días trabajados', s: XS.head }]
+  ];
+  const usados = new Set(['NI', 'CE']);
+  filas.forEach((f, i) => {
+    const r = 4 + i;
+    const cels = f.cods.map((c) => {
+      if (/NI/.test(c)) usados.add('NI'); if (/CE/.test(c)) usados.add('CE');
+      usados.add(c.replace(/^CE \/ /, '').replace(/ \/ NI$/, ''));
+      return { v: c, s: dpdStyleRH(c) };
+    });
+    rows.push([{ v: f.area, s: XS.text }, { v: f.eqTxt, s: XS.text }, { v: fullName(f.e), s: XS.text }, ...cels,
+      { f: dpdFormula(r, firstDayCol, lastDayCol), v: f.cods.reduce((t, c) => t + dpdDiaVal(c), 0), s: XS.diasFmt }]);
+  });
+  const lastRow = rows.length;
+  // Significado de los códigos
+  rows.push([], [{ v: 'SIGNIFICADO DE LOS CÓDIGOS', s: XS.bold }], [{ v: 'Código', s: XS.head }, { v: 'Qué significa', s: XS.head }, { v: 'Cómo se cuenta', s: XS.head }]);
+  Object.keys(DPD_SIG).filter((k) => usados.has(k)).forEach((k) => rows.push([{ v: k, s: dpdStyleRH(k === 'NI' ? 'A / NI' : k === 'CE' ? 'CE / A' : k) }, { v: DPD_SIG[k][0], s: XS.wrap }, { v: DPD_SIG[k][1], s: XS.wrap }]));
+  // Notas
+  rows.push([], [{ v: 'NOTAS', s: XS.bold }]);
+  const admin = (S.areas || []).filter((a) => a.requiere_lista === false || sinLista(a.id)).map((a) => a.name);
+  const notas = [
+    'Cada fila es una persona; la columna "Equipo · Líder" indica el equipo al cierre del periodo.',
+    'Los códigos salen de los pases de lista, permisos, descansos, vacaciones aprobadas, altas y bajas registrados en la app.',
+    'Lo que va después de la diagonal es la incidencia del día.',
+    `No incluye áreas que no requieren pase de lista (oficina presencial)${admin.length ? ': ' + admin.join(', ') : ''}.`,
+    'Días trabajados: cada día con asistencia (A o CE / A, con o sin incidencia) cuenta 1 y cada medio día (C4 / Ab4) cuenta 0.5. Faltas, descansos, vacaciones y permisos sin asistencia no cuentan.',
+    cambiosNota.length ? 'Cambios de equipo en el periodo: ' + cambiosNota.join(' · ') + '.' : 'Cambios de equipo en el periodo: ninguno.',
+    ingresosNota.length ? 'Nuevos ingresos en el periodo: ' + ingresosNota.join(' · ') + '.' : 'Nuevos ingresos en el periodo: ninguno.',
+    ...(enCurso ? [`Periodo en curso: el reporte llega hasta el ${fmtDate(dias[dias.length - 1])}; los días posteriores aún no ocurren.`] : []),
+    `Generado el ${fmtDate(hoy)}, ${new Date().toTimeString().slice(0, 5)} por ${S.me.full_name || ''}.`
+  ];
+  notas.forEach((n) => rows.push([{ v: '• ' + n, s: XS.base }]));
+  return {
+    name: 'DÍA POR DÍA', rows, cols: [15, 13, 22, ...dias.map(() => 10.5), 11],
+    heights: Object.assign([], { 0: 26, 1: 32, 2: 30 }),
+    merges: [`A1:${last}1`, `A2:${last}2`],
+    freeze: [4, 3], printRows: ['3', '3'], autoFilter: `A3:${last}${lastRow}`,
+    portrait: false, oficio: dias.length > 16, footer: ldPie(),
+    vacio: false, enCurso, cambios: cambiosNota, ingresos: ingresosNota, personas: filas.length, revList, sinIngreso
+  };
+}
+const DPD_CLAVES_ORDEN = 'Claves: A asistió sin incidencias · A / R retardo · A / SA salida anticipada · A / P permiso con asistencia · A / I inactividad · A / DC desconexión · A / OI otra incidencia · P permiso sin asistencia · F falta · C8 / Ab8 falta de día completo con / sin justificante · C4 / Ab4 medio día con / sin justificante · D descanso · V vacaciones · NI nuevo ingreso (primer día, incluida la capacitación) · CE cambio de equipo · — no laboraba · REV revisar. Detalle completo al final de la hoja.';
+// Resumen previo (sección 17) + validaciones (sección 18) antes de descargar el reporte oficial
+function dpdResumenDescargar(hoja, nombre, onDescargar) {
+  const nC = hoja.cambios.length, nI = hoja.ingresos.length;
+  const li = (arr) => arr.length ? '<ul style="margin:4px 0 0 18px">' + arr.map((x) => `<li>${esc(x)}</li>`).join('') + '</ul>' : '';
+  const adv = [];
+  if (hoja.revList && hoja.revList.length) adv.push(`<b>${hoja.revList.length} registro(s) incompleto(s) (REV)</b> a revisar antes de dar el reporte por definitivo: ` + hoja.revList.slice(0, 20).map(([n, d]) => `${esc(n)} (${fmtDate(d).slice(0, 5)})`).join(' · ') + (hoja.revList.length > 20 ? ' …' : ''));
+  if (hoja.sinIngreso && hoja.sinIngreso.length) adv.push(`<b>${hoja.sinIngreso.length} persona(s) sin fecha de ingreso</b> (el NI no se puede ubicar): ` + hoja.sinIngreso.slice(0, 20).map(esc).join(' · '));
+  const body = `
+    <div class="notice n-info">Este reporte incluye <b>${nC} cambio(s) de equipo</b> y <b>${nI} nuevo(s) ingreso(s)</b> en el periodo · ${hoja.personas} persona(s).${hoja.enCurso ? ' <b>Periodo en curso:</b> solo incluye los días ya transcurridos.' : ''}</div>
+    ${nC ? `<div style="margin-top:8px"><b>Cambios de equipo</b>${li(hoja.cambios)}</div>` : ''}
+    ${nI ? `<div style="margin-top:8px"><b>Nuevos ingresos</b>${li(hoja.ingresos)}</div>` : ''}
+    ${adv.length ? `<div class="notice n-warn" style="margin-top:10px">${adv.join('<br>')}</div>` : '<div class="notice n-ok" style="margin-top:10px">Sin inconsistencias detectadas: ningún día vacío, líderes y Administrativos excluidos, una fila por persona.</div>'}`;
+  modal({ title: 'Resumen antes de generar', body, actions: [{ label: 'Cancelar' }, { label: 'Descargar Excel', cls: 'primary', run: () => onDescargar() }] });
+}
 function imprimirAsistencia() {
   const t = todayMX(), grupos = ldGrupos();
   if (!grupos.length) return toast('No tienes equipos para consultar', true);
@@ -3040,9 +3187,17 @@ function imprimirAsistencia() {
       const sufijo = v.grupo ? '_' + ldSafe(groupLabel(sel[0])) : areaTxt === 'Todas' ? '' : '_' + areaTxt;
       const D = await ldDatos(ini, fin);
       if (v.formato === 'dpd') {
-        const hoja = dpdHoja(D, sel, days, perLargo);
-        if (hoja.vacio) throw new Error(v.grupo ? 'Ese equipo no tiene personal en ese periodo.' : 'Tus equipos no tienen personal en ese periodo.');
-        return xlsx([hoja], `Asistencia_${perArch}${sufijo}.xlsx`);
+        if (v.periodo === 'dia') {   // "por día" conserva el constructor anterior; el formato oficial es quincenal/mensual
+          const hoja = dpdHoja(D, sel, days, perLargo);
+          if (hoja.vacio) throw new Error(v.grupo ? 'Ese equipo no tiene personal en ese periodo.' : 'Tus equipos no tienen personal en ese periodo.');
+          return xlsx([hoja], `Asistencia_${perArch}${sufijo}.xlsx`);
+        }
+        const areaArch = v.grupo ? ldSafe(groupLabel(sel[0])) : AS.area ? ldSafe(areaName(AS.area)) : 'Todas';
+        const nomArch = v.periodo === 'mes' ? `Asistencia_${v.mes}_mensual_${areaArch}.xlsx` : `Asistencia_${v.mes}_${v.quin === '1' ? '1ra' : '2da'}_quincena_${areaArch}.xlsx`;
+        const hoja = dpdHojaRH(D, sel, days, { titulo: `${ldEmpresa()} · REPORTE DE ASISTENCIA · ${perLargo}` });
+        if (hoja.vacio) throw new Error(hoja.enCurso && !hoja.personas ? 'Ese periodo todavía no tiene días transcurridos.' : (v.grupo ? 'Ese equipo no tiene personal en ese periodo.' : 'No hay personal con pase de lista en ese periodo.'));
+        dpdResumenDescargar(hoja, nomArch, () => xlsx([hoja], nomArch));
+        return;
       }
       let out;
       if (v.periodo === 'dia') {
@@ -7159,7 +7314,7 @@ function renderAguinaldos() {
 // ───── Excel (.xlsx) en el formato de pre-nómina de la empresa ─────
 // Escritor mínimo de SpreadsheetML: celdas con valor, fórmula (con su resultado ya calculado) y estilos fijos.
 const XS = { base: 0, head: 1, money: 2, text: 3, date: 4, int: 5, title: 6, total: 7, time: 8, bold: 9, adj: 10, wrap: 11, sub: 12, warn: 13, dec: 14,
-  code: 15, codeF: 16, codeD: 17, codeR: 18, codeV: 19, codeRev: 20, intB: 21, titleW: 22 };
+  code: 15, codeF: 16, codeD: 17, codeR: 18, codeV: 19, codeRev: 20, intB: 21, titleW: 22, codeCE: 23, codeRevW: 24, diasFmt: 25 };
 const xmlEsc = (s) => String(s ?? '').replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c])).replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F]/g, '');
 const colL = (n) => { let s = ''; for (n++; n; n = Math.floor((n - 1) / 26)) s = String.fromCharCode(65 + ((n - 1) % 26)) + s; return s; };
 const xlDate = (iso) => iso ? (Date.UTC(...iso.split('-').map((x, i) => Number(x) - (i === 1 ? 1 : 0))) - Date.UTC(1899, 11, 30)) / 86400000 : null;
@@ -7190,12 +7345,12 @@ function xlsxNames(sheets) {
 }
 function xlsxBuild(sheets) {
   const styles = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
-<numFmts count="3"><numFmt numFmtId="164" formatCode="&quot;$&quot;#,##0.00;\\-&quot;$&quot;#,##0.00;&quot;-&quot;"/><numFmt numFmtId="165" formatCode="dd/mm/yyyy"/><numFmt numFmtId="166" formatCode="[h]:mm"/></numFmts>
+<numFmts count="4"><numFmt numFmtId="164" formatCode="&quot;$&quot;#,##0.00;\\-&quot;$&quot;#,##0.00;&quot;-&quot;"/><numFmt numFmtId="165" formatCode="dd/mm/yyyy"/><numFmt numFmtId="166" formatCode="[h]:mm"/><numFmt numFmtId="167" formatCode="0.0"/></numFmts>
 <fonts count="5"><font><sz val="10"/><name val="Arial"/></font><font><b/><sz val="10"/><color rgb="FFFFFFFF"/><name val="Arial"/></font><font><b/><sz val="13"/><name val="Arial"/></font><font><b/><sz val="10"/><name val="Arial"/></font><font><i/><sz val="9"/><color rgb="FF595959"/><name val="Arial"/></font></fonts>
-<fills count="9"><fill><patternFill patternType="none"/></fill><fill><patternFill patternType="gray125"/></fill><fill><patternFill patternType="solid"><fgColor rgb="FF0070C0"/></patternFill></fill><fill><patternFill patternType="solid"><fgColor rgb="FFFFF2CC"/></patternFill></fill><fill><patternFill patternType="solid"><fgColor rgb="FFF8CBAD"/></patternFill></fill><fill><patternFill patternType="solid"><fgColor rgb="FFF4CCCC"/></patternFill></fill><fill><patternFill patternType="solid"><fgColor rgb="FFE7E6E6"/></patternFill></fill><fill><patternFill patternType="solid"><fgColor rgb="FFFFE699"/></patternFill></fill><fill><patternFill patternType="solid"><fgColor rgb="FFDDEBF7"/></patternFill></fill></fills>
+<fills count="11"><fill><patternFill patternType="none"/></fill><fill><patternFill patternType="gray125"/></fill><fill><patternFill patternType="solid"><fgColor rgb="FF0070C0"/></patternFill></fill><fill><patternFill patternType="solid"><fgColor rgb="FFFFF2CC"/></patternFill></fill><fill><patternFill patternType="solid"><fgColor rgb="FFF8CBAD"/></patternFill></fill><fill><patternFill patternType="solid"><fgColor rgb="FFF4CCCC"/></patternFill></fill><fill><patternFill patternType="solid"><fgColor rgb="FFE7E6E6"/></patternFill></fill><fill><patternFill patternType="solid"><fgColor rgb="FFFFE699"/></patternFill></fill><fill><patternFill patternType="solid"><fgColor rgb="FFDDEBF7"/></patternFill></fill><fill><patternFill patternType="solid"><fgColor rgb="FFE4DFEC"/></patternFill></fill><fill><patternFill patternType="solid"><fgColor rgb="FFFCE4D6"/></patternFill></fill></fills>
 <borders count="3"><border/><border><left style="thin"><color rgb="FFBFBFBF"/></left><right style="thin"><color rgb="FFBFBFBF"/></right><top style="thin"><color rgb="FFBFBFBF"/></top><bottom style="thin"><color rgb="FFBFBFBF"/></bottom></border><border><top style="medium"/><bottom style="double"/></border></borders>
 <cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs>
-<cellXfs count="23">
+<cellXfs count="26">
 <xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/>
 <xf numFmtId="0" fontId="1" fillId="2" borderId="1" xfId="0" applyFont="1" applyFill="1" applyBorder="1" applyAlignment="1"><alignment horizontal="center" vertical="center" wrapText="1"/></xf>
 <xf numFmtId="164" fontId="0" fillId="0" borderId="1" xfId="0" applyNumberFormat="1" applyBorder="1"/>
@@ -7219,6 +7374,9 @@ function xlsxBuild(sheets) {
 <xf numFmtId="49" fontId="3" fillId="3" borderId="1" xfId="0" applyNumberFormat="1" applyFont="1" applyFill="1" applyBorder="1" applyAlignment="1"><alignment horizontal="center" vertical="center"/></xf>
 <xf numFmtId="1" fontId="3" fillId="0" borderId="1" xfId="0" applyNumberFormat="1" applyFont="1" applyBorder="1" applyAlignment="1"><alignment horizontal="center"/></xf>
 <xf numFmtId="0" fontId="2" fillId="0" borderId="0" xfId="0" applyFont="1" applyAlignment="1"><alignment horizontal="center" vertical="center" wrapText="1"/></xf>
+<xf numFmtId="49" fontId="0" fillId="9" borderId="1" xfId="0" applyNumberFormat="1" applyFont="1" applyFill="1" applyBorder="1" applyAlignment="1"><alignment horizontal="center" vertical="center"/></xf>
+<xf numFmtId="49" fontId="3" fillId="10" borderId="1" xfId="0" applyNumberFormat="1" applyFont="1" applyFill="1" applyBorder="1" applyAlignment="1"><alignment horizontal="center" vertical="center"/></xf>
+<xf numFmtId="167" fontId="0" fillId="0" borderId="1" xfId="0" applyNumberFormat="1" applyBorder="1" applyAlignment="1"><alignment horizontal="center"/></xf>
 </cellXfs><cellStyles count="1"><cellStyle name="Normal" xfId="0" builtinId="0"/></cellStyles></styleSheet>`;
   const files = [
     { name: '[Content_Types].xml', data: `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/><Override PartName="/xl/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"/>${sheets.map((_, i) => `<Override PartName="/xl/worksheets/sheet${i + 1}.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>`).join('')}</Types>` },
