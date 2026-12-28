@@ -390,14 +390,15 @@ async function logout() {
 
 // ───────────────────────── shell y rutas ─────────────────────────
 
-/* === Fase 0 · Vista de Conciliación empleado <-> usuario (SOLO LECTURA) === */
+/* === Fase 0 · Vista de Conciliación empleado <-> usuario (escritura controlada) === */
 /* ============================================================================
-   Enterprise HR · Fase 0 · Vista REAL de Conciliación empleado ↔ usuario
+   Enterprise HR · Fase 0 · Vista de Conciliación empleado ↔ usuario
    ----------------------------------------------------------------------------
-   PREPARADO PARA RAMA AISLADA · SOLO LECTURA · NO DESPLEGAR A PRODUCCIÓN
-   - Lee datos reales (profiles, employees) con consultas de solo lectura.
-   - NO escribe: vincular/desvincular quedan DESHABILITADOS hasta que se
-     apruebe y ejecute la migración (employees.user_id + RPC) en Fase 0.2.
+   RAMA AISLADA · Escritura CONTROLADA: vinculación INDIVIDUAL confirmada por RH.
+   - Lectura de profiles/employees (incluye employees.user_id, ya migrado).
+   - Única escritura: rpc('conciliacion_vincular', {p_emp,p_user,p_acreditado:true})
+     disparada por acción individual, con confirmación expresa de identidad.
+   - NO hay desvinculación ni vinculación masiva.
    - Acceso exclusivo RH/Dirección (además del gate de VIEWS).
    Integración: agregar la entrada en VIEWS y pegar este módulo en app.js.
    ============================================================================ */
@@ -412,8 +413,9 @@ const _norm = s => (s||'').toLowerCase().normalize('NFD').replace(/[\u0300-\u036
 const _STOP = new Set(['de','del','la','las','los','y','e']);
 const _words = s => _norm(s).split(' ').filter(w => w && !_STOP.has(w));
 const _puedeConciliar = () => is('developer','director','rh_general','rh_area'); // RH/Dirección
+const _nomEmp = e => [e.nombre, e.apellido_paterno, e.apellido_materno].filter(Boolean).join(' ');
 
-// Clasifica los candidatos de un usuario contra los expedientes (solo lectura)
+// Clasifica los candidatos de un usuario contra los expedientes disponibles (solo lectura)
 function _candidatos(user, emps){
   const pu = _words(user.full_name);
   if (pu.length < 2) return { clase:'nombre_incompleto', cands:[] };
@@ -426,7 +428,35 @@ function _candidatos(user, emps){
   return { clase:'sin_candidato', cands:[] };
 }
 
-// -- 3) Vista ----------------------------------------------------------------
+// -- 3) Confirmación + vinculación INDIVIDUAL (única escritura) --------------
+function _confirmarVinculo(p, emp, done){
+  const body = document.createElement('div');
+  body.innerHTML = `
+    <div class="notice n-warn">Verifica que el expediente y el usuario correspondan a <b>la misma persona</b>. Esta acción vincula de forma individual y queda auditada.</div>
+    <div class="tblwrap"><table class="tbl"><tbody>
+      <tr><th style="width:38%">Usuario (profiles)</th><td>${esc(p.full_name)} <span class="muted small">· ${esc(p.role)}</span></td></tr>
+      <tr><th>Expediente (employees)</th><td>${esc(_nomEmp(emp))}${emp.num_empleado?` <span class="muted small">· #${esc(emp.num_empleado)}</span>`:''}</td></tr>
+    </tbody></table></div>
+    <label class="chk" style="display:flex;gap:8px;align-items:flex-start;margin-top:10px">
+      <input type="checkbox" id="cc_acred">
+      <span>Confirmo, como RH/Dirección, que <b>acredité la identidad</b> y que este usuario corresponde a este expediente.</span>
+    </label>`;
+  modal({
+    title: 'Validar y vincular',
+    body,
+    actions: [
+      { label: 'Cancelar' },
+      { label: 'Validar y vincular', cls: 'primary', run: async ({ el }) => {
+          if (!$('#cc_acred', el).checked) { showErr(el, { message: 'Debes confirmar la acreditación de identidad para continuar.' }); return false; }
+          await rpc('conciliacion_vincular', { p_emp: emp.id, p_user: p.id, p_acreditado: true });
+          toast('Vinculado: ' + p.full_name + ' ↔ ' + _nomEmp(emp));
+          done && done();
+        } }
+    ]
+  });
+}
+
+// -- 4) Vista ----------------------------------------------------------------
 async function viewConciliacion(){
   const v = $('#view');
   if (!_puedeConciliar()){
@@ -435,10 +465,10 @@ async function viewConciliacion(){
   }
   v.innerHTML = `<div class="card empty">Cargando conciliación…</div>`;
 
-  // Consultas de SOLO LECTURA (sin escritura). user_id aún no existe (Fase 0.2).
+  // Consultas de lectura. employees.user_id ya existe (migración Fase 0 aplicada).
   const [profiles, emps] = await Promise.all([
     db('profiles').select('id,full_name,role,active').order('full_name').get(),
-    db('employees').select('id,nombre,apellido_paterno,apellido_materno,area_id,status')
+    db('employees').select('id,nombre,apellido_paterno,apellido_materno,num_empleado,area_id,status,user_id')
       .in('status', ['activo','alta_pendiente']).get()
   ]);
 
@@ -448,55 +478,80 @@ async function viewConciliacion(){
   profiles.forEach(p => { const k=_norm(p.full_name); (porNombre[k]=porNombre[k]||[]).push(p); });
   const dupSet = new Set(Object.values(porNombre).filter(a=>a.length>1).flat().map(p=>p.id));
 
+  // enlaces ya existentes
+  const empByUser = {};               // user_id -> expediente vinculado
+  emps.forEach(e => { if (e.user_id) empByUser[e.user_id] = e; });
+  const disponibles = emps.filter(e => !e.user_id);   // expedientes libres para sugerir
+
   // clasificación por usuario operativo (tl/supervisor, activo)
   const operativos = profiles.filter(p => p.active && (p.role==='tl' || p.role==='supervisor'));
-  const filas = operativos.map(p => ({ p, ...(_candidatos(p, emps)), dup: dupSet.has(p.id) }));
+  const filas = operativos.map(p => {
+    if (empByUser[p.id]) return { p, clase:'vinculado', cands:[empByUser[p.id]], dup:false };
+    return { p, ...(_candidatos(p, disponibles)), dup: dupSet.has(p.id) };
+  });
 
+  const esAlta = f => !f.dup && f.clase==='alta';
   const tot = {
-    alta:    filas.filter(f=>!f.dup && f.clase==='alta').length,
-    revisar: filas.filter(f=> f.dup || ['ambigua','sin_candidato','nombre_incompleto'].includes(f.clase)).length,
-    admin:   profiles.filter(p=>admin.has(p.role)).length,
-    dup:     Object.values(porNombre).filter(a=>a.length>1).length
+    pendientes: filas.filter(esAlta).length,
+    vinculados: Object.keys(empByUser).length,
+    ambiguos:   filas.filter(f=>!f.dup && f.clase==='ambigua').length,
+    bloqueados: filas.filter(f=> f.dup || ['sin_candidato','nombre_incompleto'].includes(f.clase)).length
   };
 
-  const estado = f => f.dup ? ['Perfil duplicado','b-pur']
-    : f.clase==='alta'            ? ['Candidato · por acreditar','b-acc']
-    : f.clase==='ambigua'         ? ['Identidad ambigua','b-warn']
-    : f.clase==='nombre_incompleto'? ['Nombre incompleto','b-warn']
-    :                                ['Sin candidato','b-bad'];
+  const estado = f => f.clase==='vinculado' ? ['Vinculado','b-acc']
+    : f.dup                        ? ['Perfil duplicado · bloqueado','b-pur']
+    : f.clase==='alta'             ? ['Candidato · por acreditar','b-acc']
+    : f.clase==='ambigua'          ? ['Identidad ambigua · bloqueado','b-warn']
+    : f.clase==='nombre_incompleto'? ['Nombre incompleto · bloqueado','b-warn']
+    :                                ['Sin candidato · bloqueado','b-bad'];
 
   v.innerHTML = `
     <div class="pagehead"><div><h1>Conciliación empleado ↔ usuario</h1>
-      <div class="muted small">Sugerencias de correspondencia. Nada se vincula automáticamente. Validación individual de RH/Dirección.</div></div></div>
-    <div class="notice n-warn">Escritura deshabilitada: la vinculación requiere la migración <b>employees.user_id</b> y su RPC, pendientes de aprobación (Fase 0.2). Esta vista es de <b>solo lectura</b>.</div>
+      <div class="muted small">Vinculación individual, confirmada por RH/Dirección. Nada se vincula automáticamente ni de forma masiva.</div></div></div>
     <div class="bandejas" style="margin-top:12px">
-      <div class="bandeja"><b>${tot.alta}</b><span>por acreditar</span></div>
-      <div class="bandeja"><b>${tot.revisar}</b><span>requieren revisión</span></div>
-      <div class="bandeja"><b>${tot.dup}</b><span>perfiles duplicados</span></div>
-      <div class="bandeja"><b>${tot.admin}</b><span>administrativos</span></div>
+      <div class="bandeja"><b>${tot.pendientes}</b><span>pendientes</span></div>
+      <div class="bandeja"><b>${tot.vinculados}</b><span>vinculados</span></div>
+      <div class="bandeja"><b>${tot.ambiguos}</b><span>ambiguos</span></div>
+      <div class="bandeja"><b>${tot.bloqueados}</b><span>bloqueados</span></div>
     </div>
     <div class="card pad" style="margin-top:12px"><div class="tblwrap"><table class="tbl">
-      <thead><tr><th>Usuario (profiles)</th><th>Rol</th><th>Candidato sugerido (employees)</th><th>Estado</th><th></th></tr></thead>
+      <thead><tr><th>Usuario (profiles)</th><th>Rol</th><th>Expediente</th><th>Estado</th><th></th></tr></thead>
       <tbody>${filas.map((f,i)=>{
         const [t,c]=estado(f); const cand=f.cands[0];
+        const puedeValidar = esAlta(f);
         return `<tr>
           <td class="nm">${esc(f.p.full_name)}</td>
           <td>${f.p.role}</td>
-          <td class="small">${cand?esc([cand.nombre,cand.apellido_paterno,cand.apellido_materno].join(' ')):'<span class="muted">—</span>'}${f.clase==='ambigua'?` <span class="muted">(+${f.cands.length-1})</span>`:''}</td>
+          <td class="small">${cand?esc(_nomEmp(cand)):'<span class="muted">—</span>'}${f.clase==='ambigua'?` <span class="muted">(+${f.cands.length-1})</span>`:''}</td>
           <td><span class="badge ${c}">${t}</span></td>
-          <td><button class="btn sm" data-conc="${i}" disabled title="Pendiente de migración/aprobación">Validar</button></td>
+          <td>${puedeValidar
+            ? `<button class="btn sm primary" data-conc="${i}">Validar y vincular</button>`
+            : `<button class="btn sm" disabled title="${f.clase==='vinculado'?'Ya vinculado':'Caso bloqueado: requiere resolución de RH'}">Validar</button>`}</td>
         </tr>`;
       }).join('')}</tbody>
     </table></div></div>
     <div class="card pad"><div class="eyebrow" style="margin-bottom:8px">Usuarios administrativos (No aplica)</div>
       <div class="small">${profiles.filter(p=>admin.has(p.role)).map(p=>esc(p.full_name)+' ('+p.role+')').join(' · ')}</div></div>`;
+
+  // Acción individual: abrir confirmación con acreditación obligatoria.
+  v.querySelectorAll('[data-conc]').forEach(btn => {
+    if (btn.disabled) return;
+    btn.onclick = () => {
+      const f = filas[+btn.dataset.conc];
+      if (!esAlta(f)) return; // defensa: solo altas no duplicadas
+      _confirmarVinculo(f.p, f.cands[0], () => viewConciliacion());
+    };
+  });
 }
 
 /* ----------------------------------------------------------------------------
-   Nota de seguridad: este módulo NO contiene ninguna llamada de escritura
-   (db(...).update/insert/delete ni rpc('conciliacion_*')). La vinculación real
-   se habilita en Fase 0.2, únicamente vía rpc('conciliacion_vincular', ...)
-   con autorización RH/Dirección y acreditación explícita.
+   Seguridad: la ÚNICA escritura es rpc('conciliacion_vincular', …, p_acreditado:true),
+   disparada por acción individual tras confirmación de identidad. No hay
+   desvinculación, no hay vinculación masiva y los casos duplicados/ambiguos/
+   incompletos quedan con el botón deshabilitado (no se pueden forzar).
+   El backend (RPC SECURITY DEFINER + my_role()) revalida rol, acreditación,
+   existencia, ausencia de relación previa, duplicidad y unicidad; la auditoría
+   queda en audit_log (quién, cuándo, expediente y cuenta).
    ---------------------------------------------------------------------------- */
 /* === fin Fase 0 Conciliación === */
 
