@@ -1845,8 +1845,12 @@ async function viewPersonal() {
   const nMkt = actEmps.filter((e) => /market/i.test(areaName(e.area_id))).length;
   const nCob = actEmps.filter((e) => /cobran/i.test(areaName(e.area_id))).length;
   const nOp = opGroups.filter((g) => g.active).length;
-  const nLid = actEmps.filter((e) => { const g = S.groups.find((x) => x.id === e.group_id); return g && g.tipo === 'lideres'; }).length;
-  const nPend = emps.filter((e) => ['activo', 'alta_pendiente'].includes(e.status) && !e.group_id).length;
+  const nLid = opGroups.filter((g) => g.active && g.tl_id).length;
+  const nSinEquipo = emps.filter((e) => ['activo', 'alta_pendiente'].includes(e.status) && !e.group_id).length;
+  const nLidSinUser = opGroups.filter((g) => g.active && g.tl_id && !leadEmp(g)).length;
+  const nEqSinLider = opGroups.filter((g) => g.active && !g.tl_id).length;
+  const nPend = nSinEquipo + nLidSinUser + nEqSinLider;
+  const areaSum = areas.map((a) => esc(a.name) + ' ' + actEmps.filter((e) => e.area_id === a.id).length).join(' + ') + ' = ' + counts.activo;
   const statBadge = (e) => (statusBadge(e.status) || '');
   const memberRow = (e) => `<button type="button" class="item" data-id="${e.id}" style="box-shadow:none">
       <span class="grow" style="min-width:0"><span class="nm">${esc(fullName(e))}</span><br><span class="small muted">${e.num_empleado ? esc(e.num_empleado) + ' · ' : ''}${esc(e.puesto || 'Sin puesto')}</span></span>
@@ -1863,8 +1867,9 @@ async function viewPersonal() {
       ${is('developer', 'rh_general', 'rh_area') ? `<button type="button" class="btn sm" data-cer="${x.id}">Rechazar</button><button type="button" class="btn sm primary" data-cea="${x.id}">Aceptar</button>` : '<span class="badge b-warn">Pendiente</span>'}</div>`; }).join('')}</div></div>` : ''}
   ${(() => { const sg = emps.filter((e) => ['activo', 'alta_pendiente'].includes(e.status) && !e.group_id); return sg.length ? `<div class="notice n-warn" style="margin-bottom:12px;display:flex;gap:8px;align-items:center;flex-wrap:wrap"><span class="grow"><b>${sg.length} ${sg.length === 1 ? 'persona sin grupo' : 'personas sin grupo'}</b> (no aparecen en ningún pase de lista): ${sg.slice(0, 12).map((e) => `<a href="#" data-sgp="${e.id}">${esc(fullName(e))}</a>`).join(' · ')}${sg.length > 12 ? ' …' : ''}</span><button type="button" class="btn sm" id="p_sg">Ver solo sin grupo</button></div>` : ''; })()}
   <div class="tiles" style="grid-template-columns:repeat(6,minmax(0,1fr));margin-bottom:12px">
-    ${tile(counts.activo, 'Activos')}${tile(nMkt, 'Marketing', 'color:var(--accent)')}${tile(nCob, 'Cobranza', 'color:var(--ok)')}${tile(nOp, 'Equipos operativos')}${tile(nLid, 'Líderes')}${tile(nPend, 'Pendientes', nPend ? 'color:var(--warn)' : '')}
+    ${tile(counts.activo, 'Activos')}${tile(nMkt, 'Marketing', 'color:var(--accent)')}${tile(nCob, 'Cobranza', 'color:var(--ok)')}${tile(nOp, 'Equipos operativos')}${tile(nLid, 'Líderes de equipo')}${tile(nPend, 'Pendientes', nPend ? 'color:var(--warn)' : '')}
   </div>
+  ${areas.length > 1 ? `<div class="small muted" style="margin:-6px 0 12px">Áreas: ${areaSum}.</div>` : ''}
   <div class="ex-tabs" role="tablist" style="margin-bottom:12px">
     <button data-tab="equipo" class="${PS.tab === 'equipo' ? 'on' : ''}">Por área y equipo</button>
     <button data-tab="todos" class="${PS.tab === 'todos' ? 'on' : ''}">Todos los empleados</button>
@@ -1943,10 +1948,21 @@ async function viewPersonal() {
             <div class="list" style="padding:0 10px 10px">${mem.length ? mem.map(memberRow).join('') : '<div class="empty small">Sin integrantes que coincidan</div>'}</div></details>`;
         });
       }
-      // Pendientes de asignación
-      const sinGrupo = emps.filter((e) => ['activo', 'alta_pendiente'].includes(e.status) && !e.group_id && matchStatus(e) && matchQ(e)).sort(sortName);
-      if (sinGrupo.length) {
-        html += `<div class="eyebrow" style="margin:16px 0 8px;color:var(--warn)">Pendientes de asignación (${sinGrupo.length})</div><div class="card" style="padding:0 10px 10px"><div class="list" style="padding-top:10px">${sinGrupo.map(memberRow).join('')}</div></div>`;
+      // Pendientes (categorías diferenciadas)
+      const sinGrupo = emps.filter((e) => ['activo', 'alta_pendiente'].includes(e.status) && !e.group_id).sort(sortName);
+      const lidPend = opGroups.filter((g) => g.active && g.tl_id && !leadEmp(g));
+      const eqSinLid = opGroups.filter((g) => g.active && !g.tl_id);
+      const totPend = sinGrupo.length + lidPend.length + eqSinLid.length;
+      if (totPend) {
+        const pcat = (lb, n) => `<div class="row" style="padding:8px 2px;border-top:1px solid var(--soft)"><b class="grow">${lb}</b><span class="badge ${n ? 'b-warn' : 'b-mut'}">${n}</span></div>`;
+        html += `<div class="eyebrow" style="margin:16px 0 8px;color:var(--warn)">Pendientes (${totPend})</div><div class="card pad">`
+          + pcat('Empleados sin equipo', sinGrupo.length)
+          + (sinGrupo.length ? `<div class="list">${sinGrupo.map(memberRow).join('')}</div>` : '')
+          + pcat('Líderes sin usuario vinculado', lidPend.length)
+          + (lidPend.length ? `<div class="list">${lidPend.map((g) => `<div class="item" style="box-shadow:none"><span class="grow"><span class="nm">${esc(leadName(g))}</span><br><span class="small muted">${esc(areaName(g.area_id))} · ${esc(g.name)}</span></span><span class="badge b-warn">sin usuario</span></div>`).join('')}</div>` : '')
+          + pcat('Equipos sin líder confirmado', eqSinLid.length)
+          + (eqSinLid.length ? `<div class="list">${eqSinLid.map((g) => `<div class="item" style="box-shadow:none"><span class="grow"><span class="nm">${esc(g.name)}</span><br><span class="small muted">${esc(areaName(g.area_id))}</span></span><span class="badge b-mut">sin líder</span></div>`).join('')}</div>` : '')
+          + `</div>`;
       }
       box.innerHTML = html;
       bindFilters(renderTab);
