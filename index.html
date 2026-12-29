@@ -30,6 +30,9 @@ body{background:var(--bg);color:var(--ink);font:15px/1.45 'Inter','IBM Plex Sans
 button,input,select,textarea{font:inherit;color:inherit}
 button{cursor:pointer}
 a{color:var(--accent)}
+/* Premium Light · estados de foco accesibles y consistentes */
+.btn:focus-visible,.inp:focus-visible,.field input:focus-visible,.field select:focus-visible,.field textarea:focus-visible,.seg button:focus-visible,.chip:focus-visible,a:focus-visible,.tile:focus-visible,.item:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+.btn,.tile,.item,.nav a,.tabbar a{transition:background .12s ease,border-color .12s ease,box-shadow .12s ease}
 .hidden{display:none!important}
 .mono{font-family:var(--mono)}
 .muted{color:var(--muted)}
@@ -46,6 +49,7 @@ a{color:var(--accent)}
 .nav a{display:flex;align-items:center;gap:10px;color:#D5DDE4;text-decoration:none;padding:8px 10px;border-radius:8px;min-height:40px;flex-shrink:0}
 .nav a.on{background:var(--ink2);color:#fff;font-weight:600;box-shadow:inset 3px 0 0 var(--accent)}
 .nav a:hover{background:var(--ink2)}
+.nav a:focus-visible{outline:2px solid var(--accent);outline-offset:-2px}
 .side .me{flex-shrink:0;margin-top:10px;border-top:1px solid #2D3D4B;padding:12px 8px 0;font-size:13px;background:var(--ink)}
 .side .me b{display:block;font-size:14px}
 .main{flex:1;min-width:0;display:flex;flex-direction:column}
@@ -109,7 +113,7 @@ table.tbl{width:100%;border-collapse:collapse;font-size:14px}
 .n-info{background:var(--accent-t);color:var(--accent-d)} .n-warn{background:var(--warn-t);color:#5C3D00} .n-bad{background:var(--bad-t);color:#7A2109}
 
 /* Pase de lista */
-.att-head{background:var(--ink);color:#fff;border-radius:var(--r);padding:14px;display:flex;flex-direction:column;gap:10px;margin-bottom:10px}
+.att-head{background:var(--ink);color:#fff;border-radius:var(--r);padding:14px;display:flex;flex-direction:column;gap:10px;margin-bottom:10px;box-shadow:var(--sh)}
 .att-head select,.att-head input{background:var(--ink2);color:#fff;border:1px solid #3A4B5A;border-radius:8px;min-height:40px;padding:0 10px}
 .prog{flex:1;height:8px;background:#2D3D4B;border-radius:99px;overflow:hidden}
 .prog i{display:block;height:8px;background:var(--accent);border-radius:99px}
@@ -236,7 +240,7 @@ details.card summary{cursor:pointer}
 .person .more{font-size:12px;font-weight:600;color:var(--accent);white-space:nowrap}
 .nav a svg{flex-shrink:0;opacity:.9}
 .tiles{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px;margin:6px 0 4px}
-.tile{position:relative;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:6px;min-height:88px;padding:10px 6px;border:1px solid var(--line);border-radius:12px;background:#fff;color:var(--ink);text-decoration:none;font-size:13px;font-weight:600;text-align:center;line-height:1.2}
+.tile{position:relative;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:6px;min-height:88px;padding:10px 6px;border:1px solid var(--line);border-radius:12px;background:#fff;color:var(--ink);text-decoration:none;font-size:13px;font-weight:600;text-align:center;line-height:1.2;box-shadow:var(--sh)}
 .tile svg{color:var(--accent)}
 .tile:hover,.tile.on{border-color:var(--accent);background:var(--accent-t)}
 .tile .cnt{position:absolute;top:6px;right:6px}
