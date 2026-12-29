@@ -1964,6 +1964,7 @@ async function viewPersonal() {
       if (totPend) {
         const pcat = (lb, n) => `<div class="row" style="padding:8px 2px;border-top:1px solid var(--soft)"><b class="grow">${lb}</b><span class="badge ${n ? 'b-warn' : 'b-mut'}">${n}</span></div>`;
         html += `<div class="eyebrow" style="margin:16px 0 8px;color:var(--warn)">Pendientes (${totPend})</div><div class="card pad">`
+          + (PS.status ? `<div class="small muted" style="padding:2px 2px 8px">Con un estatus seleccionado, solo «Empleados sin equipo» se filtra por estatus; los pendientes de grupo (líder/equipo) son estructurales y no dependen del estatus.</div>` : '')
           + pcat('Empleados sin equipo', sinGrupo.length)
           + (sinGrupo.length ? `<div class="list">${sinGrupo.map(memberRow).join('')}</div>` : '')
           + pcat('Líder con perfil, sin empleado vinculado', lidPend.length)
