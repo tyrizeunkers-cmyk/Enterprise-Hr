@@ -1845,6 +1845,8 @@ async function viewPersonal() {
   const nMkt = actEmps.filter((e) => /market/i.test(areaName(e.area_id))).length;
   const nCob = actEmps.filter((e) => /cobran/i.test(areaName(e.area_id))).length;
   const nOp = opGroups.filter((g) => g.active).length;
+  const nOpInact = opGroups.filter((g) => !g.active).length;
+  const nSupG = supGroups.length, nBolsaG = bolsaGroups.length;
   const nLid = opGroups.filter((g) => g.active && g.tl_id).length;
   const nSinEquipo = emps.filter((e) => ['activo', 'alta_pendiente'].includes(e.status) && !e.group_id).length;
   const nLidSinUser = opGroups.filter((g) => g.active && g.tl_id && !leadEmp(g)).length;
@@ -1869,7 +1871,7 @@ async function viewPersonal() {
   <div class="tiles" style="grid-template-columns:repeat(6,minmax(0,1fr));margin-bottom:12px">
     ${tile(counts.activo, 'Activos')}${tile(nMkt, 'Marketing', 'color:var(--accent)')}${tile(nCob, 'Cobranza', 'color:var(--ok)')}${tile(nOp, 'Equipos operativos')}${tile(nLid, 'Líderes de equipo')}${tile(nPend, 'Pendientes', nPend ? 'color:var(--warn)' : '')}
   </div>
-  ${areas.length > 1 ? `<div class="small muted" style="margin:-6px 0 12px">Áreas: ${areaSum}.</div>` : ''}
+  ${areas.length > 1 ? `<div class="small muted" style="margin:-6px 0 12px">Áreas: ${areaSum}. · Equipos: ${nOp} operativos activos${nOpInact ? ` · ${nOpInact} inactivo${nOpInact === 1 ? '' : 's'}` : ''} · ${nSupG} de supervisión · ${nBolsaG} bolsa${nBolsaG === 1 ? '' : 's'}.</div>` : ''}
   <div class="ex-tabs" role="tablist" style="margin-bottom:12px">
     <button data-tab="equipo" class="${PS.tab === 'equipo' ? 'on' : ''}">Por área y equipo</button>
     <button data-tab="todos" class="${PS.tab === 'todos' ? 'on' : ''}">Todos los empleados</button>
@@ -1878,14 +1880,14 @@ async function viewPersonal() {
   </div>
   <div id="ptab"></div>`;
 
-  const filterBar = (withGroup) => `<div class="card pad" style="display:flex;flex-direction:column;gap:10px;margin-bottom:12px">
+  const filterBar = (opts) => { opts = opts || {}; const ctrl = (opts.status ? 1 : 0) + (areas.length > 1 ? 1 : 0) + (opts.group ? 1 : 0); if (!ctrl && false) return ''; return `<div class="card pad" style="display:flex;flex-direction:column;gap:10px;margin-bottom:12px">
     <input class="inp" id="pq" type="search" placeholder="Buscar por nombre, número o puesto" value="${esc(PS.q)}" aria-label="Buscar">
-    <div class="row">
-      <div class="seg" role="group" aria-label="Estatus">${statusOpts.map(([k, l]) => `<button type="button" data-st="${k}" class="${PS.status === k ? 'on' : ''}">${l}${k && counts[k] ? ` (${counts[k]})` : ''}</button>`).join('')}</div>
+    ${ctrl ? `<div class="row">
+      ${opts.status ? `<div class="seg" role="group" aria-label="Estatus">${statusOpts.map(([k, l]) => `<button type="button" data-st="${k}" class="${PS.status === k ? 'on' : ''}">${l}${k && counts[k] ? ` (${counts[k]})` : ''}</button>`).join('')}</div>` : ''}
       ${areas.length > 1 ? `<select class="inp" id="pa" aria-label="Área"><option value="">Todas las áreas</option>${areas.map((a) => `<option value="${a.id}"${PS.area === a.id ? ' selected' : ''}>${esc(a.name)}</option>`).join('')}</select>` : ''}
-      ${withGroup ? `<select class="inp" id="pg" aria-label="Grupo"><option value="">Todos los grupos</option><option value="none"${PS.group === 'none' ? ' selected' : ''}>Sin grupo</option>${S.groups.filter((g) => !PS.area || g.area_id === PS.area).filter((g) => seesAllAreas() || S.myAreas.includes(g.area_id) || g.tl_id === S.me.id).map((g) => `<option value="${g.id}"${PS.group === g.id ? ' selected' : ''}>${areas.length > 1 && !PS.area ? esc(areaName(g.area_id)) + ' · ' : ''}${esc(g.name)}</option>`).join('')}</select>` : ''}
-    </div>
-  </div>`;
+      ${opts.group ? `<select class="inp" id="pg" aria-label="Grupo"><option value="">Todos los grupos</option><option value="none"${PS.group === 'none' ? ' selected' : ''}>Sin grupo</option>${S.groups.filter((g) => !PS.area || g.area_id === PS.area).filter((g) => seesAllAreas() || S.myAreas.includes(g.area_id) || g.tl_id === S.me.id).map((g) => `<option value="${g.id}"${PS.group === g.id ? ' selected' : ''}>${areas.length > 1 && !PS.area ? esc(areaName(g.area_id)) + ' · ' : ''}${esc(g.name)}</option>`).join('')}</select>` : ''}
+    </div>` : ''}
+  </div>`; };
 
   const bindFilters = (redraw) => {
     if ($('#pq')) $('#pq').oninput = (e) => { PS.q = e.target.value; redraw(); };
@@ -1898,7 +1900,7 @@ async function viewPersonal() {
     $$('[data-tab]').forEach((b) => b.classList.toggle('on', b.dataset.tab === PS.tab));
     const box = $('#ptab');
     if (PS.tab === 'todos') {
-      box.innerHTML = filterBar(true) + '<div class="list" id="plist"></div>';
+      box.innerHTML = filterBar({ group: true, status: true }) + '<div class="list" id="plist"></div>';
       const draw = () => {
         const q = norm(PS.q);
         const rows = emps.filter((e) => (!PS.status || e.status === PS.status) && (!PS.area || e.area_id === PS.area)
@@ -1919,22 +1921,27 @@ async function viewPersonal() {
     if (PS.tab === 'equipo') {
       const q = norm(PS.q);
       const areasOrd = areas.slice().sort((a, b) => (/cobran/i.test(b.name) ? 1 : 0) - (/cobran/i.test(a.name) ? 1 : 0) || (/market/i.test(b.name) ? 1 : 0) - (/market/i.test(a.name) ? 1 : 0) || a.name.localeCompare(b.name, 'es'));
-      let html = filterBar(false);
+      let html = filterBar({ status: true });
       areasOrd.forEach((a) => {
         if (PS.area && a.id !== PS.area) return;
-        const teams = sortGroups(opGroups.filter((g) => g.area_id === a.id));
+        const teams = sortGroups(opGroups.filter((g) => g.area_id === a.id && g.active));
         const shownTeams = teams.map((g) => {
           const mem = membersOf(g.id).filter((e) => matchStatus(e) && matchQ(e)).sort(sortName);
           if (q && !mem.length) return '';
           const act = membersOf(g.id).filter((e) => e.status === 'activo').length;
           return `<details class="card" style="margin-bottom:8px;padding:0"${q ? ' open' : ''}><summary style="list-style:none;display:flex;align-items:center;gap:10px;padding:12px 14px;cursor:pointer">
-            <span class="grow" style="min-width:0"><span class="nm">${esc(leadName(g))}</span>${leadPend(g) ? ' <span class="badge b-warn" title="Usuario no vinculado">Vínculo pendiente</span>' : ''}${!g.active ? ' <span class="badge b-mut">Inactivo</span>' : ''}<br><span class="small muted">${esc(a.name)}${leadPuesto(g) ? ' · ' + esc(leadPuesto(g)) : ''} · ${act} ${act === 1 ? 'integrante' : 'integrantes'}</span></span>
+            <span class="grow" style="min-width:0"><span class="nm">${esc(leadName(g))}</span>${leadPend(g) ? ' <span class="badge b-warn" title="Líder con perfil, sin empleado vinculado">Vínculo pendiente</span>' : ''}${!g.tl_id ? ' <span class="badge b-mut">Sin líder</span>' : ''}<br><span class="small muted">${esc(a.name)}${leadPuesto(g) ? ' · ' + esc(leadPuesto(g)) : ''} · ${act} ${act === 1 ? 'integrante' : 'integrantes'}</span></span>
             <span class="badge b-acc">${mem.length}</span></summary>
             <div class="list" style="padding:0 10px 10px">${mem.length ? mem.map(memberRow).join('') : '<div class="empty small">Sin integrantes que coincidan</div>'}</div></details>`;
         }).filter(Boolean).join('');
         if (!shownTeams && (q || PS.status)) return;
         html += `<div class="eyebrow" style="margin:14px 0 8px;color:${/cobran/i.test(a.name) ? 'var(--ok)' : 'var(--accent)'}">${esc(a.name.toUpperCase())}</div>${shownTeams || '<div class="empty small">Sin equipos operativos</div>'}`;
       });
+      // Equipos operativos inactivos (mismo criterio: tipo agentes, no bolsa)
+      const inact = opGroups.filter((g) => !g.active && (!PS.area || g.area_id === PS.area) && (!q || norm(g.name).includes(q)));
+      if (inact.length) {
+        html += `<div class="eyebrow" style="margin:16px 0 8px;color:var(--muted)">Equipos inactivos (${inact.length})</div>` + inact.map((g) => `<div class="card pad" style="margin-bottom:8px;display:flex;align-items:center;gap:10px"><span class="grow" style="min-width:0"><span class="nm">${esc(g.name)}</span><br><span class="small muted">${esc(areaName(g.area_id))}</span></span><span class="badge b-mut">Inactivo</span></div>`).join('');
+      }
       // Supervisión y bolsas (no son equipos operativos)
       const supList = supGroups.concat(bolsaGroups).filter((g) => !PS.area || g.area_id === PS.area);
       if (supList.length) {
@@ -1948,19 +1955,20 @@ async function viewPersonal() {
             <div class="list" style="padding:0 10px 10px">${mem.length ? mem.map(memberRow).join('') : '<div class="empty small">Sin integrantes que coincidan</div>'}</div></details>`;
         });
       }
-      // Pendientes (categorías diferenciadas)
-      const sinGrupo = emps.filter((e) => ['activo', 'alta_pendiente'].includes(e.status) && !e.group_id).sort(sortName);
-      const lidPend = opGroups.filter((g) => g.active && g.tl_id && !leadEmp(g));
-      const eqSinLid = opGroups.filter((g) => g.active && !g.tl_id);
+      // Pendientes (categorías diferenciadas; respetan los filtros de área y estatus)
+      const inArea = (aid) => !PS.area || aid === PS.area;
+      const sinGrupo = emps.filter((e) => ['activo', 'alta_pendiente'].includes(e.status) && !e.group_id && inArea(e.area_id) && matchStatus(e) && matchQ(e)).sort(sortName);
+      const lidPend = opGroups.filter((g) => g.active && g.tl_id && !leadEmp(g) && inArea(g.area_id) && (!q || norm(leadName(g) + ' ' + g.name).includes(q)));
+      const eqSinLid = opGroups.filter((g) => g.active && !g.tl_id && inArea(g.area_id) && (!q || norm(g.name).includes(q)));
       const totPend = sinGrupo.length + lidPend.length + eqSinLid.length;
       if (totPend) {
         const pcat = (lb, n) => `<div class="row" style="padding:8px 2px;border-top:1px solid var(--soft)"><b class="grow">${lb}</b><span class="badge ${n ? 'b-warn' : 'b-mut'}">${n}</span></div>`;
         html += `<div class="eyebrow" style="margin:16px 0 8px;color:var(--warn)">Pendientes (${totPend})</div><div class="card pad">`
           + pcat('Empleados sin equipo', sinGrupo.length)
           + (sinGrupo.length ? `<div class="list">${sinGrupo.map(memberRow).join('')}</div>` : '')
-          + pcat('Líderes sin usuario vinculado', lidPend.length)
-          + (lidPend.length ? `<div class="list">${lidPend.map((g) => `<div class="item" style="box-shadow:none"><span class="grow"><span class="nm">${esc(leadName(g))}</span><br><span class="small muted">${esc(areaName(g.area_id))} · ${esc(g.name)}</span></span><span class="badge b-warn">sin usuario</span></div>`).join('')}</div>` : '')
-          + pcat('Equipos sin líder confirmado', eqSinLid.length)
+          + pcat('Líder con perfil, sin empleado vinculado', lidPend.length)
+          + (lidPend.length ? `<div class="list">${lidPend.map((g) => `<div class="item" style="box-shadow:none"><span class="grow"><span class="nm">${esc(leadName(g))}</span><br><span class="small muted">${esc(areaName(g.area_id))} · ${esc(g.name)}</span></span><span class="badge b-warn">perfil sin empleado</span></div>`).join('')}</div>` : '')
+          + pcat('Equipo sin líder (sin titular)', eqSinLid.length)
           + (eqSinLid.length ? `<div class="list">${eqSinLid.map((g) => `<div class="item" style="box-shadow:none"><span class="grow"><span class="nm">${esc(g.name)}</span><br><span class="small muted">${esc(areaName(g.area_id))}</span></span><span class="badge b-mut">sin líder</span></div>`).join('')}</div>` : '')
           + `</div>`;
       }
@@ -1977,7 +1985,7 @@ async function viewPersonal() {
         if (q && !norm(nm + ' ' + esc(g.name)).includes(q)) return null;
         return { g, le, nm };
       }).filter(Boolean).sort((x, y) => x.nm.localeCompare(y.nm, 'es'));
-      box.innerHTML = filterBar(false) + `<div class="scrollx"><table class="tbl"><thead><tr><th>Líder</th><th>Área</th><th>Equipo</th><th>Puesto</th><th>Estado</th></tr></thead><tbody>${rows.length ? rows.map(({ g, le, nm }) => `<tr${le ? ` data-id="${le.id}" style="cursor:pointer"` : ''}><td><span class="nm">${esc(nm)}</span>${leadPend(g) ? ' <span class="badge b-warn">Vínculo pendiente</span>' : ''}</td><td>${esc(areaName(g.area_id))}</td><td>${esc(g.tipo === 'lideres' ? 'Supervisión' : g.name)}</td><td>${le ? esc(le.puesto || 'Sin puesto') : '—'}</td><td>${le ? statusBadge(le.status) : (g.active ? '<span class="badge b-mut">Activo</span>' : '<span class="badge b-mut">Inactivo</span>')}</td></tr>`).join('') : '<tr><td colspan="5"><div class="empty">Sin resultados</div></td></tr>'}</tbody></table></div>`;
+      box.innerHTML = filterBar({}) + `<div class="scrollx"><table class="tbl"><thead><tr><th>Líder</th><th>Área</th><th>Equipo</th><th>Puesto</th><th>Estado</th></tr></thead><tbody>${rows.length ? rows.map(({ g, le, nm }) => `<tr${le ? ` data-id="${le.id}" style="cursor:pointer"` : ''}><td><span class="nm">${esc(nm)}</span>${leadPend(g) ? ' <span class="badge b-warn">Vínculo pendiente</span>' : ''}</td><td>${esc(areaName(g.area_id))}</td><td>${esc(g.tipo === 'lideres' ? 'Supervisión' : g.name)}</td><td>${le ? esc(le.puesto || 'Sin puesto') : '—'}</td><td>${le ? statusBadge(le.status) : (g.active ? '<span class="badge b-mut">Activo</span>' : '<span class="badge b-mut">Inactivo</span>')}</td></tr>`).join('') : '<tr><td colspan="5"><div class="empty">Sin resultados</div></td></tr>'}</tbody></table></div>`;
       bindFilters(renderTab);
       $$('#ptab tr[data-id]').forEach((tr) => tr.onclick = () => openEmployee(tr.dataset.id, fx));
       return;
@@ -1985,7 +1993,7 @@ async function viewPersonal() {
     if (PS.tab === 'equipos') {
       const q = norm(PS.q);
       const rows = opGroups.filter((g) => (!PS.area || g.area_id === PS.area) && (!q || norm(g.name + ' ' + leadName(g)).includes(q))).sort((a, b) => (a.area_id === b.area_id ? a.name.localeCompare(b.name, 'es') : areaName(a.area_id).localeCompare(areaName(b.area_id), 'es')));
-      box.innerHTML = filterBar(false) + `<div class="scrollx"><table class="tbl"><thead><tr><th>Equipo</th><th>Área</th><th>Líder</th><th>Integrantes</th><th>Estado</th></tr></thead><tbody>${rows.length ? rows.map((g) => { const act = membersOf(g.id).filter((e) => e.status === 'activo').length; return `<tr><td><span class="nm">${esc(g.name)}</span></td><td>${esc(areaName(g.area_id))}</td><td>${esc(leadName(g))}${leadPend(g) ? ' <span class="badge b-warn">pendiente</span>' : ''}</td><td class="mono">${act}</td><td>${g.active ? '<span class="badge b-ok">Activo</span>' : '<span class="badge b-mut">Inactivo</span>'}</td></tr>`; }).join('') : '<tr><td colspan="5"><div class="empty">Sin resultados</div></td></tr>'}</tbody></table></div>`;
+      box.innerHTML = filterBar({}) + `<div class="scrollx"><table class="tbl"><thead><tr><th>Equipo</th><th>Área</th><th>Líder</th><th>Integrantes</th><th>Estado</th></tr></thead><tbody>${rows.length ? rows.map((g) => { const act = membersOf(g.id).filter((e) => e.status === 'activo').length; return `<tr><td><span class="nm">${esc(g.name)}</span></td><td>${esc(areaName(g.area_id))}</td><td>${esc(leadName(g))}${leadPend(g) ? ' <span class="badge b-warn">pendiente</span>' : ''}</td><td class="mono">${act}</td><td>${g.active ? '<span class="badge b-ok">Activo</span>' : '<span class="badge b-mut">Inactivo</span>'}</td></tr>`; }).join('') : '<tr><td colspan="5"><div class="empty">Sin resultados</div></td></tr>'}</tbody></table></div>`;
       bindFilters(renderTab);
       return;
     }
