@@ -2,7 +2,7 @@
    Los permisos reales están en la base de datos (RLS). Aquí solo se decide qué botones mostrar. */
 'use strict';
 const CFG = window.HR_CONFIG || {};
-const APP_VERSION = '0.50.0';
+const APP_VERSION = '0.52.0';
 const TZ = 'America/Mexico_City';
 
 // ───────────────────────── utilidades ─────────────────────────
@@ -109,6 +109,7 @@ async function http(path, { method = 'GET', body, headers = {}, auth = true } = 
 }
 // Nivel de la sesión (aal1: solo contraseña · aal2: con código de verificación en dos pasos)
 function jwtAal(t) { try { return JSON.parse(atob(String(t).split('.')[1].replace(/-/g, '+').replace(/_/g, '/'))).aal || null; } catch { return null; } }
+const factoresTotp = (u) => ((u && u.factors) || []).filter((f) => f.factor_type === 'totp' && f.status === 'verified').map((f) => f.id);
 const factorTotp = (u) => ((u && u.factors) || []).find((f) => f.factor_type === 'totp' && f.status === 'verified');
 function setSession(d) {
   if (!d) { S.session = null; store.del('hr.session'); return; }
@@ -271,16 +272,19 @@ async function boot() {
   if (fg) return renderFirma(fg[1]);
   S.session = store.get('hr.session');
   if (!S.session) return renderLogin();
+  prefCarga(S.session.user && S.session.user.id);
   try {
     await ensureFresh();
     const uid = S.session.user.id;
     // Con verificación en dos pasos activada, la sesión solo con contraseña pide el código
-    if (S.session.aal !== 'aal2' && !CFG.demo) { const u = await http('/auth/v1/user').catch(() => null); const f = factorTotp(u); if (f) return renderMfa(f.id); }
+    if (S.session.aal !== 'aal2' && !CFG.demo) { const u = await http('/auth/v1/user').catch(() => null); if (factorTotp(u)) return renderMfa(factoresTotp(u)); }
+    if (CFG.mfa && S.session.aal !== 'aal2') { const m = await rpc('mfa_estado').catch(() => null); if (m && m.vigente) return renderMfaAlta(); }
     let me = null;
     try { me = await rpc('mi_perfil'); } catch { [me] = await db('profiles').eq('id', uid).get(); }
     S.me = me || null;
     if (!S.me || !S.me.role || !S.me.active) return renderNoRole();
     await loadCatalogs();
+    [S.mfa, S.fac] = await Promise.all([CFG.mfa ? rpc('mfa_estado').catch(() => null) : null, CFG.puestos ? rpc('mis_facultades').catch(() => null) : null]);
     renderShell();
     route();
   } catch (e) {
@@ -298,9 +302,11 @@ async function loadCatalogs() {
     db('area_transfer_blocks').get(),
     db('area_metrics').order('sort').get()
   ]);
+  groups.forEach((g) => { g.es_bolsa = !!g.es_bolsa && !g.tl_id; });   // Sin equipo nunca tiene líder: con líder es un equipo real
   Object.assign(S, { areas, groups, profiles, myAreas: ua.map((x) => x.area_id), blocks, metrics: metricsRows });
 }
 function renderLogin(err) {
+  prefCarga(null);   // sin sesión, la identidad original
   $('#app').innerHTML = `<form class="login" id="lf"><div class="card">
     <div class="logo">HR</div>
     <div><h1>Enterprise HR</h1><div class="muted">Entra con tu correo de trabajo</div></div>
@@ -319,8 +325,9 @@ function renderLogin(err) {
     try {
       const d = await http('/auth/v1/token?grant_type=password', { method: 'POST', auth: false, body: { email: fd.get('email').trim(), password: fd.get('password') } });
       setSession({ ...d, aal: 'aal1' });
+      history.replaceState(null, '', '#/inicio');   // al entrar, la primera pantalla es Inicio
       const f = factorTotp(d.user);
-      if (f && S.session.aal !== 'aal2') return renderMfa(f.id);
+      if (f && S.session.aal !== 'aal2') return renderMfa(factoresTotp(d.user));
       await boot();
     } catch (e) { renderLogin(e.message); }
   };
@@ -346,14 +353,19 @@ function renderMfa(factorId, err) {
 }
 async function mfaVerificar(factorId, code) {
   if (!/^\d{6}$/.test(code)) throw new Error('Escribe los 6 dígitos.');
+  if (Array.isArray(factorId)) {   // con más de un dispositivo sirve el código de cualquiera
+    let err; for (const id of factorId) { try { return await mfaVerificar(id, code); } catch (e) { err = e; if (!/invalid|inválid|code/i.test(e.message)) break; } }
+    throw err;
+  }
   const ch = await http(`/auth/v1/factors/${factorId}/challenge`, { method: 'POST', body: {} });
   const d = await http(`/auth/v1/factors/${factorId}/verify`, { method: 'POST', body: { challenge_id: ch.id, code } });
   setSession({ ...d, aal: 'aal2' });
 }
 // Activar o desactivar la verificación en dos pasos (Mi cuenta)
-async function mfaForm() {
+async function mfaForm(otro) {
   const u = await http('/auth/v1/user'); const f = factorTotp(u);
-  if (f) {
+  if (f && CFG.mfa && otro !== true) return mfaDispositivos(u);
+  if (f && otro !== true) {
     return modal({ title: 'Verificación en dos pasos', body: '<div class="notice n-info"><b>Activada.</b> Cada vez que entres se te pedirá el código de tu app de autenticación.</div><p class="small muted">Si cambias de teléfono, desactívala aquí antes y vuelve a activarla en el nuevo.</p>',
       actions: [{ label: 'Cerrar' }, { label: 'Desactivar', cls: 'danger', run: async () => {
         if (!(await confirmBox('Desactivar verificación en dos pasos', 'Tu cuenta quedará protegida solo con la contraseña.', { okLabel: 'Desactivar' }))) return false;
@@ -361,7 +373,7 @@ async function mfaForm() {
       } }] });
   }
   for (const x of (u.factors || []).filter((y) => y.status !== 'verified')) await http(`/auth/v1/factors/${x.id}`, { method: 'DELETE' }).catch(() => {});
-  const nf = await http('/auth/v1/factors', { method: 'POST', body: { factor_type: 'totp', friendly_name: 'Enterprise HR ' + new Date().toISOString().slice(0, 16) } });
+  const nf = await http('/auth/v1/factors', { method: 'POST', body: { factor_type: 'totp', friendly_name: 'Enterprise HR ' + new Date().toISOString().slice(0, 19) } });
   const fields = [{ k: 'code', label: 'Código de 6 dígitos', req: true, full: true }];
   modal({ title: 'Activar verificación en dos pasos', wide: true,
     body: `<div class="notice n-info">1) Abre tu app de autenticación (Google Authenticator, Microsoft Authenticator…) y escanea este código. 2) Escribe el código de 6 dígitos que te muestra.</div>
@@ -370,8 +382,31 @@ async function mfaForm() {
     actions: [{ label: 'Cancelar', run: async () => { await http(`/auth/v1/factors/${nf.id}`, { method: 'DELETE' }).catch(() => {}); } },
       { label: 'Activar', cls: 'primary', run: async ({ el }) => {
         const v = readFields(el, fields); await mfaVerificar(nf.id, String(v.code).replace(/\D/g, ''));
-        toast('Verificación en dos pasos activada');
+        if (!S.me || !$('#view')) setTimeout(boot, 0);
+        toast('Verificación en dos pasos activada'); if (CFG.mfa && S.me) { S.mfa = await rpc('mfa_estado').catch(() => null); mfaAviso(); }
       } }] });
+}
+// Obligación por rol (la decide la base): dispositivos registrados, aviso previo y registro forzoso al llegar la fecha
+async function mfaDispositivos(u) {
+  const xs = (u.factors || []).filter((f) => f.status === 'verified'), ob = !!(S.mfa && S.mfa.incluido && S.mfa.desde), solo = ob && xs.length < 2;
+  const m = modal({ title: 'Verificación en dos pasos', body: `<div class="notice n-info"><b>Activada.</b> Cada vez que entres se te pedirá el código de tu app de autenticación.${solo ? ' Tu rol la requiere: para cambiar de teléfono, primero agrega el nuevo.' : ''}</div>
+      <div class="list" style="margin-top:10px">${xs.map((f, i) => `<div class="item"><span class="grow"><b>Dispositivo ${i + 1}</b><br><span class="small muted">Registrado ${fmtDateTime(f.created_at)}</span></span>${solo ? '' : `<button type="button" class="btn sm danger" data-mq="${f.id}">Quitar</button>`}</div>`).join('')}</div>
+      <p class="small muted">Con dos dispositivos puedes entrar aunque pierdas uno. Si pierdes todos, un Administrador recupera tu acceso después de confirmar tu identidad.</p>`,
+    actions: [{ label: 'Cerrar' }, { label: 'Agregar otro dispositivo', cls: 'primary', run: () => { setTimeout(() => mfaForm(true).catch((e) => toast(e.message, true)), 0); } }] });
+  $$('[data-mq]', m.el).forEach((b) => b.onclick = async () => {
+    if (!(await confirmBox('Quitar dispositivo', xs.length > 1 ? 'Ese dispositivo deja de servir para entrar.' : 'Tu cuenta quedará protegida solo con la contraseña.', { okLabel: 'Quitar' }))) return;
+    try { await http(`/auth/v1/factors/${b.dataset.mq}`, { method: 'DELETE' }); m.close(); toast('Dispositivo retirado'); } catch (e) { toast(e.message, true); }
+  });
+}
+function mfaAviso() {
+  const c = $('#mfaAv'); if (!c) return; const m = S.mfa;
+  c.innerHTML = m && m.incluido && m.dias && !m.dispositivos ? `<div class="notice n-warn" role="status" style="margin-bottom:12px;display:flex;gap:10px;align-items:center;flex-wrap:wrap"><span class="grow"><b>${m.dias === 1 ? 'Falta 1 día' : `Faltan ${m.dias} días`} para la verificación en dos pasos obligatoria.</b> Desde el ${fmtDateTime(m.desde)} la necesitarás para entrar.</span><button type="button" class="btn sm primary" id="mfaReg">Registrar mi dispositivo</button></div>` : '';
+  if ($('#mfaReg')) $('#mfaReg').onclick = () => mfaForm().catch((e) => toast(e.message, true));
+}
+function renderMfaAlta() {
+  $('#app').innerHTML = `<div class="login"><div class="card"><div class="logo">HR</div><div><h1>Registra tu verificación en dos pasos</h1><div class="muted">Tu rol la requiere para entrar. Necesitas una app de autenticación en tu teléfono (Google Authenticator, Microsoft Authenticator…).</div></div>
+    <button class="btn primary" id="ma_ok">Registrar mi dispositivo</button><button class="btn sm" id="ma_re">Ya lo registré, continuar</button><button class="btn sm" id="ma_out" style="border:0;color:var(--accent)">Cerrar sesión</button></div></div>`;
+  $('#ma_ok').onclick = () => mfaForm().catch((e) => toast(e.message, true)); $('#ma_re').onclick = () => boot(); $('#ma_out').onclick = logout;
 }
 function renderNoRole() {
   $('#app').innerHTML = `<div class="login"><div class="card"><div class="logo">HR</div><b>${esc(S.me ? S.me.full_name : 'Tu usuario')}</b>
@@ -380,6 +415,7 @@ function renderNoRole() {
   $('#lo').onclick = logout;
 }
 async function logout() {
+  await puSuelta();   // este dispositivo deja de recibir avisos de esta cuenta
   try { if (S.session) await http('/auth/v1/logout', { method: 'POST' }); } catch { /* se cierra igual */ }
   setSession(null); S.me = null; location.hash = '';
   // La siguiente persona en este dispositivo empieza limpia
@@ -556,19 +592,21 @@ async function viewConciliacion(){
 /* === fin Fase 0 Conciliación === */
 
 const VIEWS = {
+  inicio: { label: 'Inicio', ic: '⌂', grupo: '', roles: ['developer', 'director', 'nomina', 'rh_general', 'rh_area', 'supervisor', 'tl'], render: () => viewInicio() },
   conciliacion: { label: 'Conciliación', short: 'Concil.', ic: '🔗', grupo: 'Administración', roles: ['developer', 'director', 'rh_general', 'rh_area'], render: () => viewConciliacion() },
   lista: { label: 'Pase de lista', short: 'Lista', ic: '✓', grupo: 'Operación', roles: ['developer', 'nomina', 'rh_general', 'rh_area', 'supervisor', 'tl'], render: () => viewLista() },
+  tablero: { label: 'Pase de lista', short: 'Lista', ic: '▥', grupo: 'Operación', roles: ['developer', 'nomina', 'rh_general', 'rh_area', 'supervisor', 'tl'], render: () => viewTablero() },
   personal: { label: 'Personal', ic: '👥', grupo: 'Personal', roles: ['developer', 'director', 'nomina', 'rh_general', 'rh_area', 'supervisor', 'tl'], render: () => viewPersonal() },
   casos: { label: 'Casos', ic: '⚑', grupo: 'Operación', roles: ['developer', 'director', 'rh_general', 'rh_area', 'supervisor', 'tl'], render: () => viewCasos() },
   reclutamiento: { label: 'Reclutamiento (histórico)', short: 'Reclut.', ic: '＋', grupo: 'Histórico', roles: ['developer', 'rh_general'], render: () => viewReclutamiento() },
   documentos: { label: 'Documentos', short: 'Docs', ic: '📄', grupo: 'Personal', roles: ['developer', 'director', 'nomina', 'rh_general', 'rh_area', 'supervisor', 'tl'], render: () => viewDocumentos() },
-  control_bajas: { label: 'Control de Bajas', short: 'Bajas', ic: '⇩', grupo: 'Bajas', roles: ['developer', 'director', 'nomina', 'rh_general', 'rh_area'], render: () => viewControlBajas() },
+  control_bajas: { label: 'Control de Bajas', short: 'Bajas', ic: '⇩', grupo: 'Personal', roles: ['developer', 'director', 'nomina', 'rh_general', 'rh_area'], render: () => viewControlBajas() },
   asistencia: { label: 'Asistencia', ic: '▦', grupo: 'Operación', roles: ['developer', 'director', 'nomina', 'rh_general', 'rh_area', 'supervisor'], render: () => viewAsistencia() },
   chat: { label: 'Mensajes', short: 'Chat', ic: '💬', grupo: 'Comunicación', roles: ['developer', 'director', 'nomina', 'rh_general', 'rh_area', 'supervisor', 'tl'], render: () => viewChat() },
   prenomina: { label: 'Pre-nómina', short: 'Nómina', ic: '$', grupo: 'Nómina', roles: ['developer', 'director', 'nomina'], render: () => viewPrenomina() },
-  aguinaldos: { label: 'Aguinaldos', ic: '$', grupo: 'Nómina', roles: ['developer', 'director', 'nomina'], render: () => viewAguinaldos() },
+  aguinaldos: { label: 'Aguinaldos', ic: '$', grupo: 'Personal', roles: ['developer', 'director', 'nomina'], render: () => viewAguinaldos() },
   usuarios: { label: 'Usuarios', ic: '🔑', grupo: 'Administración', roles: ['developer'], render: () => viewUsuarios() },
-  catalogos: { label: 'Áreas y grupos', short: 'Grupos', ic: '⌂', grupo: 'Personal', roles: ['developer', 'rh_general', 'rh_area'], render: () => viewCatalogos() },
+  catalogos: { label: 'Catálogos', short: 'Catálogos', ic: '⌂', grupo: 'Administración', roles: ['developer', 'rh_general', 'rh_area'], render: () => viewCatalogos() },
   informes: { label: 'Informes', ic: '▤', grupo: 'Personal', roles: ['developer', 'director', 'rh_general', 'rh_area'], render: () => viewInformes() },
   plantillas: { label: 'Plantillas', ic: '✎', grupo: 'Administración', roles: ['developer'], render: () => viewPlantillas() },
   buzon: { label: 'Buzón', ic: '✉', grupo: 'Administración', roles: ['developer'], render: () => viewBuzon() },
@@ -587,10 +625,32 @@ const MOD_DB = ['prenomina', 'documentos', 'reclutamiento', 'bitacora', 'informe
 const myPerm = () => (S.me && S.me.permisos) || {};
 const modOk = (k) => myPerm()['mod.' + k] !== false;
 const can = (k) => { const v = myPerm()[k]; return typeof v === 'boolean' ? v : PERM_ACC[k].roles.includes(role()); };
-const myViews = () => Object.entries(VIEWS).filter(([k, v]) => v.roles.includes(role()) && (k === 'usuarios' || modOk(k)));
+// El tablero Gantt es el Pase de lista: sigue usando el permiso de módulo 'lista'
+const myViews = () => Object.entries(VIEWS).filter(([k, v]) => v.roles.includes(role()) && (k === 'usuarios' || modOk(k === 'tablero' ? 'lista' : k)));
+// Módulos retirados del menú (escritorio y celular). Solo se quita el acceso: su código, datos y permisos siguen igual.
+// 'lista' es el pase de lista anterior: lo sustituye el tablero y route() manda ahí cualquier enlace viejo.
+const NAV_RETIRADOS = ['lista', 'conciliacion', 'reclutamiento', 'chat', 'prenomina', 'informes'];
+const NAV_ORDEN = ['inicio', 'tablero', 'asistencia', 'casos', 'personal', 'documentos', 'control_bajas', 'aguinaldos', 'usuarios', 'catalogos', 'plantillas', 'buzon', 'bitacora'];
+const navPos = (orden, k) => { const i = orden.indexOf(k); return i < 0 ? 99 : i; };
+const navViews = () => myViews().filter(([k]) => !NAV_RETIRADOS.includes(k)).sort((a, b) => navPos(NAV_ORDEN, a[0]) - navPos(NAV_ORDEN, b[0]));
+const navGrupos = (keys) => { const g = {}; keys.forEach((k) => { (g[VIEWS[k].grupo] = g[VIEWS[k].grupo] || []).push(k); }); return Object.entries(g); };
 // Íconos de línea uniformes (24×24, trazo)
 const ICONS = {
+  inicio: '<path d="M4 11l8-7 8 7"/><path d="M6 9.5V20h12V9.500"/><path d="M10 20v-5.500h4V20"/>',
+  campana: '<path d="M6 16.500V11a6 6 0 0 1 12 0v5.500l1.500 2h-15z"/><path d="M10 21h4"/>',
+  abajo: '<path d="M6 9l6 6 6-6"/>',
+  wx_sol: '<circle cx="12" cy="12" r="4"/><path d="M12 3v2M12 19v2M3 12h2M19 12h2M5.600 5.600l1.400 1.400M17 17l1.400 1.400M5.600 18.400L7 17M17 7l1.400-1.400"/>',
+  wx_luna: '<path d="M19.500 14.500A8 8 0 0 1 9.500 4.500a8 8 0 1 0 10 10z"/>',
+  wx_nubesol: '<path d="M8 5.500A4 4 0 0 1 14.500 8M9 2.500v1M4.200 4.700l.8.7M2.500 9.500h1"/><path d="M8 19h9a3.500 3.500 0 0 0 .3-7 5 5 0 0 0-9.500 1A3 3 0 0 0 8 19z"/>',
+  wx_nube: '<path d="M7 18h10a4 4 0 0 0 .4-8 6 6 0 0 0-11.400 1.500A3.300 3.300 0 0 0 7 18z"/>',
+  wx_niebla: '<path d="M7 13h10a3.500 3.500 0 0 0 0-7 5.500 5.500 0 0 0-10.300 1.500A2.800 2.800 0 0 0 7 13zM5 17h14M8 20.500h8"/>',
+  wx_lluvia: '<path d="M7 14h10a3.500 3.500 0 0 0 .3-7A5.500 5.500 0 0 0 7 8.200 3 3 0 0 0 7 14zM8.500 17l-1 3M12.500 17l-1 3M16.500 17l-1 3"/>',
+  wx_nieve: '<path d="M7 14h10a3.500 3.500 0 0 0 .3-7A5.500 5.500 0 0 0 7 8.200 3 3 0 0 0 7 14zM8 18h.01M12 18h.01M16 18h.01M10 21h.01M14 21h.01"/>',
+  wx_tormenta: '<path d="M7 14h10a3.500 3.500 0 0 0 .3-7A5.500 5.500 0 0 0 7 8.200 3 3 0 0 0 7 14zM13 12l-3 5h4l-2.500 4.500"/>',
   lista: '<rect x="4" y="4" width="16" height="16" rx="3"/><path d="M8.5 12.5l2.5 2.5 4.5-5"/>',
+  tablero: '<rect x="3.5" y="4.5" width="17" height="15" rx="2.5"/><path d="M7 9h6M10 12h7M7 15h4"/>',
+  control_bajas: '<circle cx="10" cy="8" r="3.5"/><path d="M3.5 20c.7-3.7 3.4-5.8 6.5-5.8 1.4 0 2.7.4 3.8 1.2"/><path d="M15 17h6"/>',
+  aguinaldos: '<rect x="4" y="10" width="16" height="10" rx="1.5"/><path d="M3 7h18v3H3zM12 7v13"/><path d="M12 7c-4 0-5-4-2.500-4 1.500 0 2.500 2 2.500 4 0-2 1-4 2.500-4C17 3 16 7 12 7z"/>',
   personal: '<circle cx="9" cy="8" r="3.2"/><path d="M3.5 19c.6-3 3-4.8 5.5-4.8s4.9 1.8 5.5 4.8"/><circle cx="16.5" cy="9" r="2.6"/><path d="M15.5 14.4c2.3-.3 4.4 1.2 5 4.6"/>',
   casos: '<path d="M6 21V4"/><path d="M6 4h11l-2.5 4 2.5 4H6"/>',
   reclutamiento: '<circle cx="10" cy="8" r="3.5"/><path d="M3.5 20c.7-3.7 3.4-5.8 6.5-5.8 1.4 0 2.7.4 3.8 1.2"/><path d="M18 14v6M15 17h6"/>',
@@ -610,11 +670,9 @@ const ICONS = {
 };
 const icon = (k, sz = 22) => `<svg viewBox="0 0 24 24" width="${sz}" height="${sz}" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${ICONS[k] || ''}</svg>`;
 // En el celular: máximo 4 secciones abajo + "Más" (el resto en un panel agrupado)
-const TAB_PRIO = ['lista', 'personal', 'chat', 'casos', 'documentos', 'reclutamiento', 'asistencia', 'prenomina', 'catalogos', 'informes', 'buzon', 'usuarios', 'plantillas', 'bitacora'];
-// Supervisión: su trabajo diario es la lista y la actividad; documentos va en "Más"
-const TAB_PRIO_SUP = ['lista', 'personal', 'casos', 'chat', 'asistencia', 'reclutamiento', 'documentos'];
-// Nómina: su trabajo diario es la pre-nómina
-const TAB_PRIO_NOM = ['lista', 'prenomina', 'chat', 'personal', 'asistencia', 'documentos'];
+const TAB_PRIO = ['inicio', 'tablero', 'personal', 'casos'];
+// Nómina no lleva casos: ahí va Asistencia. Lo que no entra abajo queda en "Más", en el mismo orden del menú
+const TAB_PRIO_NOM = ['inicio', 'tablero', 'personal', 'asistencia'];
 const navCount = (k) => Number(($(`.nav a[data-v="${k}"] .cnt`) || {}).textContent || 0);
 function refreshMoreBadge() {
   const t = $('#tabMore'); if (!t) return;
@@ -623,10 +681,9 @@ function refreshMoreBadge() {
   b.textContent = n; b.style.display = n ? '' : 'none';
 }
 function openMore() {
-  const keys = S.moreKeys || []; const groups = {};
-  keys.forEach((k) => { (groups[VIEWS[k].grupo] = groups[VIEWS[k].grupo] || []).push(k); });
+  const keys = S.moreKeys || [];
   const m = modal({ title: 'Más secciones', sheet: true, body: `
-    ${Object.entries(groups).map(([g, ks]) => `<div class="eyebrow">${esc(g)}</div><div class="tiles">${ks.map((k) => `<a class="tile" href="#/${k}" data-v="${k}">${icon(k, 26)}<span>${esc(VIEWS[k].label)}</span>${navCount(k) ? `<span class="cnt badge b-bad">${navCount(k)}</span>` : ''}</a>`).join('')}</div>`).join('')}
+    ${navGrupos(keys).map(([g, ks]) => `${g ? `<div class="eyebrow">${esc(g)}</div>` : ''}<div class="tiles">${ks.map((k) => `<a class="tile" href="#/${k}" data-v="${k}">${icon(k, 26)}<span>${esc(VIEWS[k].label)}</span>${navCount(k) ? `<span class="cnt badge b-bad">${navCount(k)}</span>` : ''}</a>`).join('')}</div>`).join('')}
     <div class="eyebrow">Cuenta</div><div class="tiles">
       <button type="button" class="tile" id="more_fb">${icon('fb', 26)}<span>Sugerencias y errores</span></button>
       <button type="button" class="tile" id="more_me">${icon('cuenta', 26)}<span>Mi cuenta</span></button></div>` });
@@ -635,22 +692,26 @@ function openMore() {
   $('#more_me', m.el).onclick = () => { m.close(); $('#menu').click(); };
 }
 function renderShell() {
-  const nav = myViews().map(([k, v]) => `<a href="#/${k}" data-v="${k}">${icon(k, 20)}${esc(v.label)}</a>`).join('');
-  const prio = is('supervisor') ? TAB_PRIO_SUP : is('nomina') ? TAB_PRIO_NOM : TAB_PRIO;
-  const byPrio = myViews().sort((a, b) => prio.indexOf(a[0]) - prio.indexOf(b[0]));
+  const items = navViews();
+  const nav = navGrupos(items.map(([k]) => k)).map(([g, ks]) => `${g ? `<div class="nav-g">${esc(g)}</div>` : ''}${ks.map((k) => `<a href="#/${k}" data-v="${k}">${icon(k, 20)}${esc(VIEWS[k].label)}</a>`).join('')}`).join('')
+    + `<div class="nav-g">Cuenta</div><a href="#" id="navMe" role="button">${icon('cuenta', 20)}Mi cuenta</a>`;
+  const prio = is('nomina') ? TAB_PRIO_NOM : TAB_PRIO;
+  const byPrio = items.slice().sort((a, b) => navPos(prio, a[0]) - navPos(prio, b[0]));
   const primary = byPrio.length <= 5 ? byPrio : byPrio.slice(0, 4);
-  S.moreKeys = byPrio.length <= 5 ? [] : byPrio.slice(4).map(([k]) => k);
+  S.moreKeys = byPrio.length <= 5 ? [] : items.map(([k]) => k).filter((k) => !primary.some(([p]) => p === k));
   const tabs = primary.map(([k, v]) => `<a href="#/${k}" data-v="${k}"><span class="ic">${icon(k)}</span><span class="lb">${esc(v.short || v.label)}</span></a>`).join('')
     + (S.moreKeys.length ? `<a href="#" id="tabMore" role="button" aria-label="Más secciones"><span class="ic">${icon('mas')}</span><span class="lb">Más</span></a>` : '');
   $('#app').innerHTML = `
-    <aside class="side"><div class="brand">Enterprise HR<small>v${APP_VERSION}</small></div><nav class="nav">${nav}</nav>
-      <div class="me"><button class="btn sm fb-btn" id="fb">💬 Sugerencias y errores</button><b>${esc(S.me.full_name)}</b><span class="muted" style="color:#A9B6C2">${esc(ROLES[role()])}</span>
-      <div class="row" style="margin-top:10px"><button class="btn sm" id="pw" style="background:none;color:#fff;border-color:#3A4B5A">Contraseña</button><button class="btn sm" id="lo" style="background:none;color:#fff;border-color:#3A4B5A">Salir</button></div></div></aside>
-    <div class="main"><div class="top"><span class="t" id="ttl">Enterprise HR</span><button class="btn sm" id="fbTop" style="background:var(--ink2);color:#fff;border-color:#3A4B5A" aria-label="Sugerencias y reportar errores">💬</button><button class="btn sm" id="menu" style="background:var(--ink2);color:#fff;border-color:#3A4B5A" aria-label="Mi cuenta">${esc(S.me.full_name.split(' ')[0])} ▾</button></div>
+    <aside class="side"><div class="brand"><span class="mk" aria-hidden="true">HR</span><span>Enterprise HR<small>v${APP_VERSION}</small></span></div><nav class="nav">${nav}</nav>
+      <div class="me"><button class="btn sm fb-btn" id="fb">${icon('fb', 17)} Sugerencias y errores</button><b>${esc(S.me.full_name)}</b><span class="muted" style="color:var(--nav-mut)">${esc(ROLES[role()])}</span>
+      <div class="row" style="margin-top:10px"><button class="btn sm" id="pw" style="background:none;color:#fff;border-color:var(--nav3)">Contraseña</button><button class="btn sm" id="lo" style="background:none;color:#fff;border-color:var(--nav3)">Salir</button></div></div></aside>
+    <div class="main"><div class="top"><span class="t" id="ttl">Enterprise HR</span>${avCampana()}<button class="btn sm" id="fbTop" style="background:var(--nav2);color:#fff;border-color:var(--nav3)" aria-label="Sugerencias y reportar errores">${icon('fb', 18)}</button><button class="btn sm" id="menu" style="background:var(--nav2);color:#fff;border-color:var(--nav3)" aria-label="Mi cuenta">${esc(S.me.full_name.split(' ')[0])} ▾</button></div>
+      <div class="tb">${avCampana()}<button type="button" class="btn sm" id="tbMe">${icon('cuenta', 18)}${esc(S.me.full_name.split(' ')[0])}</button></div>
       ${CFG.demo ? `<div class="notice n-warn" style="border-radius:0;display:flex;gap:8px;align-items:center;flex-wrap:wrap;padding:8px 12px"><span class="grow"><b>Demo</b> · como <b>${esc(S.me.full_name)}</b></span><button class="btn sm" id="demoSwitch">Cambiar usuario</button><button class="btn sm" id="demoReset">Reiniciar</button></div>` : ''}
       <div class="content" id="view"></div></div>
     <nav class="tabbar">${tabs}</nav>`;
   if ($('#tabMore')) $('#tabMore').onclick = (e) => { e.preventDefault(); openMore(); };
+  $('#navMe').onclick = (e) => { e.preventDefault(); $('#menu').click(); };
   $('#lo').onclick = logout;
   $('#pw').onclick = changePassword;
   $('#fb').onclick = () => openFeedback();
@@ -659,11 +720,13 @@ function renderShell() {
     $('#demoSwitch').onclick = logout;
     $('#demoReset').onclick = async () => { if (await confirmBox('Reiniciar demo', 'Se borran tus cambios y vuelven los datos de ejemplo.', { okLabel: 'Reiniciar' })) { window.HR_DEMO.reset(); S.me = null; location.hash = ''; renderLogin(); } };
   }
-  $('#menu').onclick = () => modal({
-    title: S.me.full_name, body: `<div class="kv"><span>Rol</span><span>${esc(ROLES[role()])}</span><span>Correo</span><span>${esc(S.me.email || '')}</span><span>Versión</span><span>${APP_VERSION}</span></div>`,
-    actions: [{ label: 'Sugerencias y errores', run: () => { setTimeout(() => openFeedback(), 0); } }, { label: 'Cambiar contraseña', run: () => { setTimeout(changePassword, 0); } }, ...(CFG.demo ? [] : [{ label: 'Verificación en dos pasos', run: () => { setTimeout(() => mfaForm().catch((e) => toast(e.message, true)), 0); } }]), { label: 'Cerrar sesión', cls: 'danger', run: () => { logout(); } }]
-  });
+  $('#menu').onclick = $('#tbMe').onclick = () => openCuenta();
+  $$('.bell').forEach((b) => b.onclick = () => avPanel());
+  avInicia();
 }
+// Cada navegación estrena contenedor: si una pantalla anterior termina de cargar tarde, escribe en el suyo (ya fuera de la página) y no encima de la actual.
+function vistaNueva() { const a = $('#view'), n = a.cloneNode(false); a.replaceWith(n); return n; }
+const sinAcceso = (k) => `<div class="card empty">No tienes acceso a <b>${esc(k)}</b>. Si lo necesitas, pídelo al administrador.</div>`;
 function route() {
   const views = myViews(); if (!views.length) return renderNoRole();
   const exp = location.hash.match(/^#\/expediente\/([0-9a-f-]{36})/i);
@@ -672,25 +735,504 @@ function route() {
     if ($('#tabMore')) $('#tabMore').classList.toggle('on', (S.moreKeys || []).includes('personal'));
     const ttl = $('#ttl'); if (ttl) ttl.textContent = 'Perfil';
     S.prevView = S.view; S.view = 'expediente'; rollWorkday();
-    $('#view').innerHTML = '<div class="empty">Cargando…</div>'; window.scrollTo(0, 0);
-    viewExpediente(exp[1]).catch((e) => { $('#view').innerHTML = `<div class="notice n-bad">${esc(e.message)}</div>`; });
+    const vx = vistaNueva(); window.scrollTo(0, 0);
+    if (!modOk('personal')) { vx.innerHTML = sinAcceso('Personal'); return; }   // el expediente es parte de Personal
+    vx.innerHTML = '<div class="empty">Cargando…</div>';
+    viewExpediente(exp[1]).catch((e) => { vx.innerHTML = `<div class="notice n-bad">${esc(e.message)}</div>`; });
     return;
   }
+  const cm = location.hash.match(/^#\/comunicado\/([\w-]{1,64})$/);   // enlace de una notificación
+  if (cm) { history.replaceState(null, '', '#/inicio'); if (CFG.avisos) setTimeout(() => comAbre(cm[1]), 0); if (S.view === 'inicio' && $('#ini')) return; }
   let k = (location.hash.match(/^#\/(\w+)/) || [])[1];
-  if (!k || !VIEWS[k] || !VIEWS[k].roles.includes(role())) k = is('tl', 'supervisor') ? 'lista' : 'personal';
+  if (!k || !VIEWS[k] || !VIEWS[k].roles.includes(role())) k = 'inicio';
+  if (k === 'lista') { k = 'tablero'; history.replaceState(null, '', '#/tablero'); }   // enlaces y favoritos del pase de lista anterior
   $$('[data-v]').forEach((a) => a.classList.toggle('on', a.dataset.v === k));
   if ($('#tabMore')) $('#tabMore').classList.toggle('on', (S.moreKeys || []).includes(k));
   const ttl = $('#ttl'); if (ttl) ttl.textContent = VIEWS[k].label;
-  const v = $('#view'); v.innerHTML = '<div class="empty">Cargando…</div>';
+  const v = vistaNueva(); v.innerHTML = '<div class="empty">Cargando…</div>';
   S.prevView = S.view; S.view = k;
+  v.classList.remove('entra'); void v.offsetWidth; v.classList.add('entra');
+  if (!views.some(([x]) => x === k)) { v.innerHTML = sinAcceso(VIEWS[k].label); return; }   // módulo quitado a esta persona: tampoco se abre por dirección
   Promise.resolve(VIEWS[k].render()).catch((e) => { v.innerHTML = `<div class="notice n-bad">${esc(e.message)}</div>`; });
   rollWorkday();
-  if (k !== 'casos') refreshCaseBadge();
-  if (k !== 'documentos') refreshDocBadge();
+  if (!['casos', 'inicio'].includes(k)) refreshCaseBadge();   // Inicio ya trae esos conteos
   if (k !== 'buzon') refreshBuzonBadge();
   if (k !== 'chat') refreshChatBadge();
 }
 window.addEventListener('hashchange', () => { if (S.me) route(); });
+
+// ───────────────────────── Preferencias por usuario (apariencia, ciudad, orden del Inicio) ─────────────────────────
+// Se guardan en este navegador con la identidad de cada usuario: nadie cambia la apariencia de otra persona.
+const PALETAS = { premium: ['Premium Light original', 'La identidad de Enterprise HR'], corporate: ['Corporate Blue', 'Azul corporativo profundo'], emerald: ['Emerald', 'Verde esmeralda'], violet: ['Violet', 'Violeta'], amber: ['Amber', 'Ámbar cálido'], cyan: ['Cyber Cyan', 'Cian tecnológico'], mono: ['Monochrome', 'Grises neutros'] };
+const PREF = { uid: null, d: {} };
+function prefCarga(uid) { WX.fallo = ''; WX.prox = 0; PREF.uid = uid || null; const d = uid ? store.get('hr.pref.' + uid) : null; PREF.d = d && typeof d === 'object' ? d : {}; aplicaPaleta(); }
+function prefSet(patch) {
+  if (!PREF.uid) return false;
+  PREF.d = { ...(store.get('hr.pref.' + PREF.uid) || PREF.d), ...patch };   // se relee por si hay otra pestaña abierta
+  store.set('hr.pref.' + PREF.uid, PREF.d);
+  return !!store.get('hr.pref.' + PREF.uid);
+}
+const paletaActual = () => (Object.hasOwn(PALETAS, PREF.d.pal || '') ? PREF.d.pal : 'premium');
+function aplicaPaleta() {
+  document.documentElement.dataset.pal = paletaActual();
+  const t = $('meta[name=theme-color]'); if (t) t.content = getComputedStyle(document.documentElement).getPropertyValue('--nav').trim() || '#101D35';
+}
+
+// ───────────────────────── Clima (WeatherAPI.com, siempre a través del servidor) ─────────────────────────
+// La app nunca conoce la clave: pide el clima a CFG.clima, que valida la ciudad, guarda la respuesta y consulta al proveedor.
+// Solo viaja la ciudad que la persona eligió. No se usa la ubicación del dispositivo.
+const WX_CADA = 45 * 60 * 1000, WX_REINTENTO = 10 * 60 * 1000;
+const WX_ERR = { proveedor: 'El servicio de clima no responde.', sin_clave: 'El servicio de clima todavía no está configurado.', clave_invalida: 'El servicio de clima rechazó la clave. Avisa al administrador.', limite: 'Se alcanzó el límite de consultas de clima. Intenta más tarde.' };
+const wxTexto = (e) => WX_ERR[e && e.code] || WX_ERR.proveedor;
+async function wxBuscar(q) { return (await http(CFG.clima + '/ciudades?' + new URLSearchParams({ q }))).map((x) => ({ n: x.n, r: x.r, lat: x.lat, lon: x.lon })); }
+const wxConsulta = (c) => http(CFG.clima + '?' + new URLSearchParams({ lat: c.lat, lon: c.lon }));
+const WX = { ocupado: false, fallo: '', prox: 0 };
+const wxHora = (ms) => new Intl.DateTimeFormat('es-MX', { ...(new Date(ms).toDateString() === new Date().toDateString() ? {} : { day: '2-digit', month: 'short' }), hour: '2-digit', minute: '2-digit', hour12: false }).format(new Date(ms));
+function wxHtml() {
+  const c = PREF.d.ciudad, w = PREF.d.wx && PREF.d.wx.ic ? PREF.d.wx : null, g = (x) => Math.round(x) + '°', lk = (id, t) => `<button type="button" class="lk" id="${id}">${t}</button>`;
+  if (!CFG.clima) return '<b style="color:#fff">Clima</b><div style="margin:4px 0">El clima todavía no está habilitado.</div>';
+  if (!c) return `<b style="color:#fff">Clima</b><div style="margin:4px 0">Elige tu ciudad para ver el clima aquí.</div>${lk('wx_c', 'Elegir ciudad')}`;
+  const cab = `<div class="wx-h"><b>${esc(c.n)}</b>${lk('wx_c', 'Cambiar ciudad')}</div>`;
+  if (!w) return cab + `<div style="margin:6px 0">${WX.ocupado ? 'Consultando el clima…' : esc(WX.fallo || 'Por ahora no hay información del clima.')}</div>${WX.ocupado ? '' : lk('wx_r', 'Reintentar')}`;
+  const viejo = w.viejo || WX.fallo || Date.now() - w.at > 2 * WX_CADA;
+  return cab + `${viejo ? `<div class="wx-v">Información anterior, de las ${wxHora(w.at)}</div>` : ''}<div class="wx-m">${icon('wx_' + (ICONS['wx_' + w.ic] ? w.ic : 'nube'), 40)}<span class="g">${g(w.t)}</span><span><b style="color:#fff">${esc(w.txt || '')}</b>${w.s != null ? `<span>Sensación ${g(w.s)}</span>` : ''}</span></div>
+    <div class="wx-d">${w.max != null ? `<span>Máx. <b>${g(w.max)}</b></span>` : ''}${w.min != null ? `<span>Mín. <b>${g(w.min)}</b></span>` : ''}${w.ll != null ? `<span>Lluvia <b>${Math.round(w.ll)}%</b></span>` : ''}</div>
+    <div class="wx-p">${WX.fallo || w.viejo ? esc(WX.fallo || WX_ERR.proveedor) : `Actualizado ${wxHora(w.at)}`} · ${w.simulado ? '<b>Datos simulados</b>' : '<a href="https://www.weatherapi.com/" target="_blank" rel="noopener noreferrer">WeatherAPI.com</a>'} · ${lk('wx_r', WX.ocupado ? 'Actualizando…' : 'Actualizar')}</div>`;
+}
+function wxPinta() {
+  const b = $('#wx'); if (!b) return; b.innerHTML = wxHtml();
+  if ($('#wx_c')) $('#wx_c').onclick = () => ciudadForm();
+  if ($('#wx_r')) { $('#wx_r').disabled = WX.ocupado; $('#wx_r').onclick = () => wxActualiza(true); }
+}
+async function wxActualiza(ya = false) {
+  const c = PREF.d.ciudad, uid = PREF.uid, w = PREF.d.wx;
+  if (!CFG.clima || !c || WX.ocupado || (!ya && Date.now() < WX.prox) || (!ya && w && w.ic && !w.viejo && !WX.fallo && Date.now() - w.at < WX_CADA)) return wxPinta();
+  const sigue = () => PREF.uid === uid && PREF.d.ciudad && PREF.d.ciudad.lat === c.lat && PREF.d.ciudad.lon === c.lon;
+  WX.ocupado = true; wxPinta();
+  try { const n = await wxConsulta(c); if (sigue()) { prefSet({ wx: n }); WX.fallo = ''; WX.prox = n.viejo ? Date.now() + WX_REINTENTO : 0; } }
+  catch (e) { if (sigue()) { WX.fallo = wxTexto(e); WX.prox = Date.now() + WX_REINTENTO; } }   // se conserva la última consulta válida, marcada como anterior
+  WX.ocupado = false;
+  if (sigue()) wxPinta(); else if (PREF.uid === uid) wxActualiza();   // cambió de ciudad mientras consultaba
+}
+const ciudadHtml = () => !CFG.clima ? '<div class="small muted">El clima todavía no está habilitado.</div>' : `<form id="ci_f" class="row"><input class="inp grow" id="ci_q" type="search" placeholder="Escribe tu ciudad" aria-label="Ciudad" maxlength="80" autocomplete="off" style="min-width:160px"><button class="btn" type="submit">Buscar</button></form>
+  <div class="small muted">${PREF.d.ciudad ? `Ciudad actual: <b>${esc(PREF.d.ciudad.n)}</b>${PREF.d.ciudad.r ? ', ' + esc(PREF.d.ciudad.r) : ''}. ` : ''}No se usa la ubicación de tu dispositivo.</div><div id="ci_l" class="list" aria-live="polite"></div>`;
+function ciudadWire(el, alElegir) {
+  const l = $('#ci_l', el); if (!l) return;
+  $('#ci_f', el).onsubmit = async (ev) => {
+    ev.preventDefault(); const q = $('#ci_q', el).value.trim(); if (q.length < 2) { l.innerHTML = '<div class="small muted">Escribe al menos dos letras.</div>'; return; }
+    const b = $('button', ev.target); b.disabled = true; l.innerHTML = '<div class="small muted">Buscando…</div>';
+    try {
+      const xs = await wxBuscar(q);
+      l.innerHTML = xs.length ? xs.map((x, i) => `<button type="button" class="item" data-ci="${i}"><span class="grow"><b>${esc(x.n)}</b><br><span class="small muted">${esc(x.r)}</span></span></button>`).join('') : '<div class="small muted">No encontramos esa ciudad. Revisa cómo está escrita.</div>';
+      $$('[data-ci]', l).forEach((y) => y.onclick = () => { WX.fallo = ''; WX.prox = 0; prefSet({ ciudad: xs[+y.dataset.ci], wx: null }); toast('Ciudad guardada: ' + xs[+y.dataset.ci].n); wxActualiza(); alElegir(); });
+    } catch (e) { l.innerHTML = `<div class="small muted">${esc(wxTexto(e))}</div>`; }
+    b.disabled = false;
+  };
+}
+setInterval(() => { if (S.me && S.view === 'inicio' && !document.hidden && PREF.d.ciudad && PREF.d.wx && !WX.ocupado && Date.now() >= WX.prox && Date.now() - PREF.d.wx.at >= WX_CADA) wxActualiza(); }, 60000);
+function ciudadForm() { const m = modal({ title: 'Ciudad para el clima', body: ciudadHtml(), actions: [{ label: 'Cerrar' }] }); ciudadWire(m.el, () => m.close()); }
+
+// ───────────────────────── Mi cuenta ─────────────────────────
+function openCuenta() {
+  let sel = paletaActual();
+  const h = (t) => `<h3 style="margin:8px 0 0;font-size:15px">${t}</h3>`;
+  const m = modal({ title: 'Mi cuenta', wide: true,
+    body: `<div class="kv"><span>Nombre</span><span>${esc(S.me.full_name)}</span><span>Rol</span><span>${esc(ROLES[role()])}</span><span>Correo</span><span>${esc(S.me.email || '')}</span><span>Versión</span><span>${APP_VERSION}</span></div>
+      <div class="row"><button type="button" class="btn sm" data-ac="fb">Sugerencias y errores</button><button type="button" class="btn sm" data-ac="pw">Cambiar contraseña</button>${CFG.demo ? '' : '<button type="button" class="btn sm" data-ac="mfa">Verificación en dos pasos</button>'}<button type="button" class="btn sm danger" data-ac="out">Cerrar sesión</button></div>
+      ${h('Apariencia')}<div class="small muted">Solo cambia tu sesión. Los colores de asistencia, alertas y estados son iguales en todas las paletas.</div>
+      <div class="pal-g" role="radiogroup" aria-label="Paleta">${Object.entries(PALETAS).map(([k, [n]]) => `<button type="button" class="pal" role="radio" data-p="${k}" aria-checked="false"><span class="m" data-pal="${k}"><i></i><i></i><i></i><i></i></span>${esc(n)}</button>`).join('')}</div>
+      <div id="pv"></div>
+      <div class="row"><button type="button" class="btn primary" id="pal_ok">Aplicar paleta</button><button type="button" class="btn" id="pal_def">Restaurar apariencia</button></div>
+      ${CFG.clima ? `${h('Ciudad para el clima')}<div id="cta_ci" style="display:flex;flex-direction:column;gap:8px"></div>` : ''}
+      ${CFG.avisos ? `${h('Notificaciones')}<div id="cta_no" style="display:flex;flex-direction:column;gap:10px"></div>` : ''}
+      ${h('Inicio')}<div class="row"><span class="grow small muted">Vuelve al orden original y expande todos los bloques.</span><button type="button" class="btn sm" id="ini_def">Restaurar distribución</button></div>`,
+    actions: [{ label: 'Cerrar' }] });
+  const el = m.el, ce = (k, t) => `<i class="tgc k-${k}">${t}</i>`;
+  const pinta = () => {
+    $$('.pal', el).forEach((b) => { const on = b.dataset.p === sel; b.setAttribute('aria-checked', on); b.tabIndex = on ? 0 : -1; });
+    $('#pv', el).innerHTML = `<div class="pv" data-pal="${sel}" aria-label="Vista previa de ${esc(PALETAS[sel][0])}"><aside><b>Enterprise HR</b><span class="on">Inicio</span><span>Personal</span></aside><div><div><b>${esc(PALETAS[sel][0])}</b><br><span class="muted">${esc(PALETAS[sel][1])}</span></div>
+      <div class="card">${ce('asistio', 'A')}${ce('retardo', 'R')}${ce('falta', 'F')}${ce('vacaciones', 'V')}<span class="badge b-ok">Aceptada</span><span class="badge b-warn">Pendiente</span></div><div><span class="btn sm primary">Acción principal</span></div></div></div>`;
+    $('#pal_ok', el).disabled = sel === paletaActual();
+    $('#pal_def', el).disabled = paletaActual() === 'premium';
+  };
+  const aplica = (k) => { const ok = prefSet({ pal: k }); aplicaPaleta(); sel = k; pinta(); toast(ok ? 'Apariencia: ' + PALETAS[k][0] : 'Se aplicó, pero este navegador no permite guardarla', !ok); };
+  $$('.pal', el).forEach((b, i, xs) => { b.onclick = () => { sel = b.dataset.p; pinta(); };
+    b.onkeydown = (e) => { const d = { ArrowRight: 1, ArrowDown: 1, ArrowLeft: -1, ArrowUp: -1 }[e.key]; if (!d) return; e.preventDefault(); const y = xs[(i + d + xs.length) % xs.length]; y.click(); y.focus(); }; });
+  $('#pal_ok', el).onclick = () => aplica(sel); $('#pal_def', el).onclick = () => aplica('premium');
+  const ciudad = () => { $('#cta_ci', el).innerHTML = ciudadHtml(); ciudadWire($('#cta_ci', el), ciudad); }; if (CFG.clima) ciudad();
+  if (CFG.avisos) noPinta($('#cta_no', el));
+  $('#ini_def', el).onclick = () => iniRestaura();
+  const ir = { fb: () => openFeedback(), pw: () => changePassword(), mfa: () => mfaForm().catch((e) => toast(e.message, true)), out: () => logout() };
+  $$('[data-ac]', el).forEach((b) => b.onclick = () => { m.close(); ir[b.dataset.ac](); });
+  pinta();
+}
+
+// ───────────────────────── Inicio ─────────────────────────
+// Solo lee tablas y funciones que ya usan los demás módulos. El alcance lo da la base de datos (RLS); aquí no se amplía.
+const INI = { D: null, seq: 0, org: false };
+const INI_DIAS = 30;
+const iniVe = (k) => navViews().some(([x]) => x === k);
+// Una sola categoría por persona. El orden es el de la barra; los colores son los de asistencia y no cambian con la paleta.
+const INI_AS = [['pre', 'Presentes', '#0F9F79', ['asistio', 'salida']], ['ret', 'Retardos', '#D97706', ['retardo']], ['med', 'Medio día (C4, Ab4)', '#6E7BD0', ['C4', 'Ab4']], ['fal', 'Faltas', '#DC2626', ['falta', 'C8', 'Ab8']],
+  ['per', 'Permisos', '#4453A8', ['permiso']], ['ina', 'Inactividad', '#B23A0A', ['inactividad']], ['vac', 'Vacaciones', '#0E7C86', ['vacaciones']], ['des', 'Descanso', '#6B7785', ['descanso']], ['sin', 'Sin registro', '#C5CEDA', [null]]];
+async function iniCarga() {
+  const hoy = todayMX(), desde = addDays(hoy, -INI_DIAS), no = Promise.resolve({ ok: false, d: [], omit: true });
+  const f = (si, p) => si ? p().then((d) => ({ ok: true, d: d || [] }), (e) => ({ ok: false, d: [], e: e.message, st: e.status })) : no;
+  const rh = is('rh_general', 'rh_area'), alta = is('developer', 'director'), as = iniVe('tablero') || iniVe('asistencia'), doc = iniVe('documentos');
+  const [emps, att, jr, vac, ret, cases, cam, mov, docP, bolsa, f30, bajas, com, cta] = await Promise.all([
+    f(true, () => db('employees').select('id,nombre,apellido_paterno,apellido_materno,area_id,group_id,status,fecha_ingreso,fecha_baja,requested_by,requested_at,origen,datos_pendientes,user_id').order('id').getAll()),
+    f(as, () => db('attendance').eq('fecha', hoy).order('id').getAll()),
+    f(as, () => db('jornada_registros').eq('fecha', hoy).neq('estado', 'anulada').order('id').getAll()),
+    f(as, () => db('vacaciones').select('id,employee_id,fechas').eq('estado', 'aprobada').eq('tipo', 'disfrute').lte('fecha_inicio', hoy).gte('fecha_fin', hoy).order('id').getAll()),
+    f(true, () => db('retiros_lista').select('id,employee_id,ultimo_dia,motivo,solicitado_by,created_at').eq('estado', 'pendiente').get()),
+    f(iniVe('casos'), () => db('cases').select('id,folio,employee_id,area_id,group_id,status,kind,decision,created_by,created_at,solicitud_lider,riesgo_tipo').order('created_at', false).limit(500).get()),
+    f(!is('nomina'), () => db('cambios_equipo').gte('solicitado_at', desde).order('solicitado_at', false).limit(100).get()),
+    f(!is('nomina'), () => db('equipo_movimientos').gte('hecho_at', desde).order('hecho_at', false).limit(100).get()),
+    f(doc, () => db('documents').select('id,tipo,employee_id,area_id,group_id,case_id,estado,created_at').neq('estado', 'anulado').gte('created_at', desde).order('created_at', false).getAll()),
+    f(!is('nomina'), () => rpc('sin_equipo')),
+    f(iniVe('personal') && !is('tl'), () => db('faltas_30d').get()),
+    f(iniVe('control_bajas'), () => rpc('control_bajas_lista', { p_desde: '2026-12-01' })),
+    f(!!CFG.avisos, () => rpc('comunicados_mios', { p_todo: false })),
+    f(is('developer') && iniVe('usuarios'), () => rpc('usuarios_por_cerrar'))
+  ]);
+  if (!emps.ok) throw new Error(emps.e);
+  const D = { hoy, at: Date.now(), att, jr, ret, cases, cam, mov, docP, bolsa, f30, bajas, com, cta, rh, alta, as: as && att.ok && vac.ok };
+  D.emps = emps.d; D.by = Object.fromEntries(emps.d.map((e) => [e.id, e]));
+  Object.assign(D.by, await personasDeMisCasos(cases.d.filter((c) => !D.by[c.employee_id])));
+  const mios = new Set(myGroups().map((g) => g.id)), enMi = (g) => !is('tl') || mios.has(g);
+  D.grupos = S.groups.filter((g) => g.active && !g.es_bolsa && (is('tl') ? mios.has(g.id) : seesAllAreas() || S.myAreas.includes(g.area_id)));
+  D.areas = visibleAreas();
+  D.act = D.emps.filter((e) => e.status === 'activo' && enMi(e.group_id));
+  // Asistencia de hoy: quienes deben aparecer en el pase de lista (mismas condiciones que el tablero)
+  const rec = {}, vs = new Set(vac.d.filter((x) => (x.fechas || []).includes(hoy)).map((x) => x.employee_id)), rt = Object.fromEntries(ret.d.map((x) => [x.employee_id, x])), ok = new Set(D.grupos.map((g) => g.id)), jrs = {};
+  att.d.forEach((a) => { (rec[a.employee_id] = rec[a.employee_id] || {})[a.turno === 'tarde' ? 't' : 'm'] = a; });
+  jr.d.forEach((x) => { (jrs[x.employee_id] = jrs[x.employee_id] || []).push(x); });
+  D.lista = D.emps.filter((e) => ['activo', 'alta_pendiente'].includes(e.status) && ok.has(e.group_id) && !sinLista(e.area_id) && ldLabora(e, hoy) && !(rt[e.id] && hoy > rt[e.id].ultimo_dia)).map((e) => {
+    const { m, t } = rec[e.id] || {}, js = jrs[e.id] || []; let k = attKey(m) || null;
+    if (!m && t) k = t.codigo || (t.incidencia === 'descanso' && !t.status ? 'descanso' : null);
+    if (vs.has(e.id) || (m && m.incidencia === 'vacaciones')) k = 'vacaciones';
+    const cat = (INI_AS.find((x) => x[3].includes(k)) || INI_AS[INI_AS.length - 1])[0];
+    return { e, cat, permiso: !!(m && m.incidencia === 'permiso') || js.some((x) => x.tipo === 'permiso'),
+      inc: !!(m && ((m.incidencias || []).length || m.incidencia === 'inactividad' || m.codigo)) || !!(t && t.codigo) || js.some((x) => ['desconexion', 'otra'].includes(x.tipo)) };
+  });
+  return D;
+}
+const iniCta = (xs) => { const c = Object.fromEntries(INI_AS.map(([k]) => [k, 0])); xs.forEach((x) => { c[x.cat]++; }); c.asis = c.pre + c.ret + c.med; c.tot = xs.length; c.permisos = xs.filter((x) => x.permiso).length; c.inc = xs.filter((x) => x.inc).length; return c; };
+const iniNom = (D, id) => D.by[id] ? fullName(D.by[id]) : 'Persona fuera de tu alcance';
+const iniAbiertos = (D) => D.cases.d.filter((c) => c.status !== 'cerrado');
+const iniFil = (o) => { const t = o.k && iniVe(o.k) ? 'a' : o.id ? 'button' : 'div'; return `<${t} class="in-l"${t === 'a' ? ` href="#/${o.k}"` : t === 'button' ? ` type="button" data-${o.id[0]}="${esc(o.id[1])}"` : ''}><span class="in-ic ${o.c || ''}">${icon(o.ic || 'casos', 17)}</span><span class="grow">${o.t}${o.s ? `<span class="small muted">${o.s}</span>` : ''}</span>${o.b || ''}</${t}>`; };
+const iniVacio = (t) => `<div class="small muted" style="padding:6px 0">${t}</div>`;
+// Indicador. Si su fuente no respondió se dice; no se muestra un cero que parezca dato.
+const iniK = (l, src, n, o = {}) => { if (src && src.omit) return ''; const mal = src && !src.ok, lk = o.k && iniVe(o.k) && !mal; return `<${lk ? `a href="#/${o.k}"` : 'div'} class="in-k${mal ? ' nd' : ''}"><span class="l">${l}</span><span class="n">${mal ? 'No disponible' : n}</span>${o.s && !mal ? `<span class="s">${o.s}</span>` : ''}</${lk ? 'a' : 'div'}>`; };
+const iniBarras = (xs) => { const mx = Math.max(1, ...xs.map((x) => x[1])); return `<div class="in-br">${xs.map(([l, n, t]) => `<span title="${esc(t || l)}">${esc(l)}</span><span class="t" title="${esc(l)}: ${n}"><i style="width:${n ? Math.max(1.5, n / mx * 100) : 0}%"></i></span><b>${n}</b>`).join('')}</div>`; };
+
+function iniResumen(D) {
+  const c = iniCta(D.lista), ab = iniAbiertos(D), A = { ok: D.as, omit: D.att.omit }, de = (n) => `${n} <small>de ${c.tot}</small>`, sol = (t) => ab.filter((x) => t.includes(x.solicitud_lider)).length;
+  const asis = c.tot ? iniK('Asistencia de hoy', A, de(c.asis), { k: iniVe('tablero') ? 'tablero' : 'asistencia', s: c.sin ? `${c.sin} sin registro todavía` : 'Lista completa' }) : '';
+  const lista = iniVe('tablero') ? 'tablero' : 'asistencia', docs = D.docP, datos = D.act.filter((e) => e.datos_pendientes).length;
+  const falt = iniK('Faltas de hoy', A, c.fal, { k: lista }) + iniK('Retardos de hoy', A, c.ret, { k: lista });
+  const inc = iniK('Incidencias de hoy', A, c.inc, { k: lista, s: 'Personas con alguna incidencia' });
+  if (is('tl')) { const mias = D.cases.d.filter((x) => x.created_by === S.me.id && x.solicitud_lider);
+    return iniK('Integrantes activos', null, D.act.length, { k: 'personal' }) + asis + falt + inc
+      + iniK('Solicitudes a RH abiertas', D.cases, mias.filter((x) => x.status !== 'cerrado').length, { k: 'casos', s: `${mias.length} enviadas en total` })
+      + iniK('Piden más información', D.cases, D.cases.d.filter(pendingForMe).length, { k: 'casos' }) + iniK('Sin equipo en tu área', D.bolsa, D.bolsa.d.length, { k: 'personal' }); }
+  if (is('supervisor')) return iniK('Colaboradores activos', null, D.act.length, { k: 'personal', s: `${D.grupos.filter((g) => g.tipo !== 'lideres').length} equipos` }) + asis + falt + inc
+    + iniK('Solicitudes abiertas', D.cases, ab.length, { k: 'casos' }) + iniK('Cambios de equipo pendientes', D.cam, D.cam.d.filter((x) => x.estado === 'pendiente').length, { k: 'personal' }) + iniK('Sin equipo', D.bolsa, D.bolsa.d.length, { k: 'personal' });
+  if (D.rh) return iniK('Personal activo', null, D.act.length, { k: 'personal' }) + asis + iniK('Solicitudes a RH pendientes', D.cases, ab.length, { k: 'casos' })
+    + iniK('Bajas en seguimiento', D.cases.ok ? D.ret : D.cases, sol(['baja']) + D.ret.d.length, { k: 'casos', s: 'Solicitudes y retiros sin resolver' }) + iniK('Actas y cartas en proceso', D.cases, sol(['acta', 'carta']), { k: 'casos' })
+    + iniK('Documentos emitidos', docs, docs.d.length, { k: 'documentos', s: `Últimos ${INI_DIAS} días` }) + iniK('Expedientes con datos pendientes', null, datos, { k: 'personal' }) + iniK('Casos de riesgo abiertos', D.cases, ab.filter((x) => x.riesgo_tipo || x.kind === 'grave').length, { k: 'casos' });
+  const b = D.bajas.d, listos = D.grupos.filter((g) => D.lista.some((x) => x.e.group_id === g.id)), comp = listos.filter((g) => D.lista.every((x) => x.e.group_id !== g.id || x.cat !== 'sin')).length;
+  return iniK('Colaboradores activos', null, D.act.length, { k: 'personal' }) + asis + falt + iniK('Equipos con lista completa hoy', A, `${comp} <small>de ${listos.length}</small>`, { k: lista })
+    + iniK('Solicitudes pendientes', D.cases, ab.length, { k: 'casos' }) + iniK('Bajas realizadas', D.bajas, b.filter((x) => x.estado === 'realizada').length, { k: 'control_bajas', s: 'Desde el 01/dic/2026' })
+    + iniK('Finiquitos por elaborar', D.bajas, b.filter((x) => x.estado !== 'rechazada' && x.finiquito === 'pendiente').length, { k: 'control_bajas' }) + iniK('Documentos emitidos', docs, docs.d.length, { k: 'documentos', s: `Últimos ${INI_DIAS} días` });
+}
+function iniAsistencia(D) {
+  if (!D.as) return iniVacio('No se pudo consultar la asistencia de hoy.');
+  const c = iniCta(D.lista); if (!c.tot) return iniVacio('Nadie debe aparecer hoy en el pase de lista.');
+  const on = INI_AS.filter(([k]) => c[k]);
+  return `<div class="in-seg" role="img" aria-label="${on.map(([k, l]) => `${l}: ${c[k]}`).join(', ')}">${on.map(([k, l, col]) => `<i style="flex:${c[k]};background:${col}" title="${l}: ${c[k]} de ${c.tot}"></i>`).join('')}</div>
+    <div class="in-lg">${INI_AS.filter(([k]) => c[k] || ['pre', 'ret', 'fal', 'sin'].includes(k)).map(([k, l, col]) => `<span><i style="background:${col}"></i>${l}<b>${c[k]}</b></span>`).join('')}</div>
+    <div class="small muted" style="margin-top:12px">Cada persona se cuenta una vez. Con permiso registrado: <b>${c.permisos}</b>. Con alguna incidencia: <b>${c.inc}</b>.</div>`;
+}
+function iniEquipos(D) {
+  const ab = iniAbiertos(D), gs = D.grupos.map((g) => ({ g, c: iniCta(D.lista.filter((x) => x.e.group_id === g.id)), n: D.act.filter((e) => e.group_id === g.id).length, s: ab.filter((x) => x.group_id === g.id).length })).filter((x) => x.n).sort((a, b) => areaName(a.g.area_id).localeCompare(areaName(b.g.area_id), 'es') || groupLabel(a.g).localeCompare(groupLabel(b.g), 'es'));
+  const v = (x, n) => D.as && x.c.tot ? n : '—';
+  return gs.length ? `<div class="scrollx"><table class="tbl"><thead><tr><th>Equipo</th><th>Líder</th><th>Activos</th><th>Asistencia</th><th>Faltas</th><th>Retardos</th><th>Incid.</th><th>Sin registro</th>${D.cases.ok ? '<th>Solicitudes</th>' : ''}</tr></thead><tbody>${gs.map((x) => `<tr><td><b>${esc(groupLabel(x.g))}</b><br><span class="small muted">${esc(areaName(x.g.area_id))}</span></td><td>${x.g.tl_id ? esc(profName(x.g.tl_id)) : '<span class="muted">Sin líder</span>'}</td><td>${x.n}</td><td>${v(x, `${x.c.asis} de ${x.c.tot}`)}</td><td>${v(x, x.c.fal)}</td><td>${v(x, x.c.ret)}</td><td>${v(x, x.c.inc)}</td><td>${v(x, x.c.sin)}</td>${D.cases.ok ? `<td>${x.s}</td>` : ''}</tr>`).join('')}</tbody></table></div>` : iniVacio('No hay equipos con personal activo en tu alcance.');
+}
+function iniDistribucion(D) {
+  const xs = D.areas.map((a) => [a.name, D.act.filter((e) => e.area_id === a.id).length]).sort((a, b) => b[1] - a[1]);
+  const eq = D.grupos.map((g) => [g.tipo === 'lideres' && g.tl_id ? 'Líderes · ' + profName(g.tl_id) : groupLabel(g), D.act.filter((e) => e.group_id === g.id).length, `${groupLabel(g)} · ${areaName(g.area_id)}${g.tl_id ? ' · ' + profName(g.tl_id) : ''}`, g.area_id]).filter((x) => x[1]).sort((a, b) => b[1] - a[1]);
+  const fuera = D.act.length - eq.reduce((n, x) => n + x[1], 0);
+  return iniBarras(xs) + (D.alta ? `<div class="eyebrow" style="margin:16px 0 8px">Por equipo</div>${iniBarras(eq)}${fuera ? `<div class="small muted" style="margin-top:8px">${fuera} sin equipo asignado.</div>` : ''}` : '');
+}
+// Cierre de cada mes según fechas de ingreso y baja. Quien no tiene la fecha necesaria se excluye y se avisa.
+function iniPlantilla(D) {
+  const base = D.emps.filter((e) => ['activo', 'baja'].includes(e.status)), sirve = base.filter((e) => e.fecha_ingreso && (e.status !== 'baja' || e.fecha_baja)), ps = [];
+  for (let i = 5; i >= 0; i--) { const y = +D.hoy.slice(0, 4), m = +D.hoy.slice(5, 7) - i, ini = new Date(Date.UTC(y, m - 1, 1)).toISOString().slice(0, 10), fin = i ? new Date(Date.UTC(y, m, 0)).toISOString().slice(0, 10) : D.hoy;
+    ps.push({ l: new Intl.DateTimeFormat('es-MX', { timeZone: 'UTC', month: 'short' }).format(new Date(ini + 'T12:00:00Z')), n: sirve.filter((e) => e.fecha_ingreso <= fin && (e.status !== 'baja' || e.fecha_baja > fin)).length, a: sirve.filter((e) => e.fecha_ingreso >= ini && e.fecha_ingreso <= fin).length, b: sirve.filter((e) => e.status === 'baja' && e.fecha_baja >= ini && e.fecha_baja <= fin).length }); }
+  const mx = Math.max(1, ...ps.map((p) => p.n));
+  return `<div class="in-co">${ps.map((p) => `<div title="${p.l}: ${p.n} colaboradores, ${p.a} ingresos, ${p.b} bajas"><b>${p.n}</b><i style="height:${Math.round(p.n / mx * 110)}px"></i><span>${p.l}</span></div>`).join('')}</div>
+    <details style="margin-top:12px"><summary class="small muted" style="cursor:pointer">Ver ingresos y bajas por mes</summary><table class="tbl" style="margin-top:6px"><thead><tr><th>Mes</th><th>Plantilla</th><th>Ingresos</th><th>Bajas</th></tr></thead><tbody>${ps.map((p) => `<tr><td>${p.l}</td><td>${p.n}</td><td>${p.a}</td><td>${p.b}</td></tr>`).join('')}</tbody></table></details>
+    <div class="small muted" style="margin-top:8px">Cierre de cada mes; el último es a hoy.${base.length - sirve.length ? ` ${base.length - sirve.length} sin fecha registrada no se incluyen.` : ''}</div>`;
+}
+function iniPendientes(D) {
+  const xs = [], pl = (n, a, b) => `<b>${n}</b> ${n === 1 ? a : b}`, ab = iniAbiertos(D), add = (n, o) => { if (n) xs.push(o); };
+  const mios = ab.filter(pendingForMe);
+  if (is('developer')) { const d = mios.filter((c) => c.status !== 'decidido').length, z = mios.length - d;
+    add(d, { c: 'b', k: 'casos', t: pl(d, 'caso por decidir', 'casos por decidir') }); add(z, { c: 'w', k: 'casos', t: pl(z, 'caso decidido por cerrar', 'casos decididos por cerrar') }); }
+  else mios.slice(0, 5).forEach((c) => xs.push({ c: 'b', k: 'casos', t: `<b>Caso #${c.folio} devuelto</b>: falta información`, s: `${esc(caseType(c))} · ${esc(iniNom(D, c.employee_id))}` }));
+  if (!is('developer')) add(mios.length > 5, { c: 'b', k: 'casos', t: `<b>${mios.length - 5}</b> más devueltos` });
+  const ap = D.emps.filter((e) => e.status === 'alta_pendiente').length; if (can('altas.aprobar')) add(ap, { c: 'w', ic: 'personal', k: 'personal', t: pl(ap, 'alta pendiente de aprobar', 'altas pendientes de aprobar') });
+  const cp = D.cam.d.filter((x) => x.estado === 'pendiente').length; if (is('developer') || D.rh) add(cp, { c: 'w', ic: 'personal', k: 'personal', t: pl(cp, 'cambio de equipo por resolver', 'cambios de equipo por resolver') });
+  add(D.cta.d.length, { c: 'w', ic: 'usuarios', k: 'usuarios', t: pl(D.cta.d.length, 'cuenta de usuario por cerrar', 'cuentas de usuario por cerrar'), s: D.cta.d.slice(0, 3).map((x) => esc(x.nombre)).join(', ') });
+  if (is('tl')) { const c = iniCta(D.lista); if (D.as) add(c.sin, { c: 'w', ic: 'tablero', k: 'tablero', t: pl(c.sin, 'persona sin registro hoy', 'personas sin registro hoy') }); add(D.bolsa.d.length, { ic: 'personal', k: 'personal', t: pl(D.bolsa.d.length, 'persona espera equipo en tu área', 'personas esperan equipo en tu área') }); }
+  if (is('nomina')) { const p = D.bajas.d.filter((x) => x.estado !== 'rechazada' && x.finiquito === 'elaborado' && x.pago === 'pendiente').length; add(p, { c: 'w', ic: 'control_bajas', k: 'control_bajas', t: pl(p, 'pago de finiquito pendiente', 'pagos de finiquito pendientes') }); }
+  const seg = ab.filter((c) => c.created_by === S.me.id && !pendingForMe(c)).length; add(seg, { k: 'casos', t: pl(seg, 'solicitud tuya en seguimiento', 'solicitudes tuyas en seguimiento') });
+  const mal = [D.cases, D.docP, D.cam].some((x) => !x.ok && !x.omit);
+  return { crit: xs.some((x) => x.c === 'b'), n: xs.length, html: (xs.length ? `<div class="in-list">${xs.map(iniFil).join('')}</div>` : mal ? '' : iniVacio('No tienes pendientes.')) + (mal ? iniVacio('Parte de la información no respondió; puede haber más pendientes.') : '') };
+}
+function iniAtencion(D) {
+  const xs = [], add = (n, o) => { if (n) xs.push(o); }, ab = iniAbiertos(D), pl = (n, a, b) => `<b>${n}</b> ${n === 1 ? a : b}`;
+  const rg = ab.filter((c) => c.riesgo_tipo || c.kind === 'grave'); add(rg.length, { c: 'b', k: 'casos', t: pl(rg.length, 'caso de riesgo abierto', 'casos de riesgo abiertos') });
+  const act = new Set(D.act.map((e) => e.id)), f3 = D.f30.d.filter((x) => x.faltas > 3 && act.has(x.employee_id)); add(f3.length, { c: 'b', ic: 'personal', k: 'personal', t: pl(f3.length, 'persona con más de 3 faltas en 30 días', 'personas con más de 3 faltas en 30 días'), s: f3.slice(0, 3).map((x) => esc(iniNom(D, x.employee_id))).join(', ') + (f3.length > 3 ? '…' : '') });
+  add(D.ret.d.length, { c: 'w', ic: 'control_bajas', k: 'personal', t: pl(D.ret.d.length, 'retiro de lista sin resolver', 'retiros de lista sin resolver') });
+  add(D.bolsa.d.length, { c: 'w', ic: 'personal', k: 'personal', t: pl(D.bolsa.d.length, 'persona sin equipo', 'personas sin equipo') });
+  if (D.as) D.grupos.forEach((g) => { const c = iniCta(D.lista.filter((x) => x.e.group_id === g.id)); if (!c.tot) return; const q = [c.sin === c.tot && 'sin pase de lista hoy', c.fal && `${c.fal} ${c.fal === 1 ? 'falta' : 'faltas'} hoy`].filter(Boolean); if (q.length) xs.push({ c: 'w', ic: 'tablero', k: iniVe('tablero') ? 'tablero' : 'asistencia', t: `<b>${esc(groupLabel(g))}</b>: ${q.join(', ')}`, s: `${esc(areaName(g.area_id))}${g.tl_id ? ' · ' + esc(profName(g.tl_id)) : ''}` }); });
+  return { crit: xs.some((x) => x.c === 'b'), n: xs.length, html: xs.length ? `<div class="in-list">${xs.slice(0, 7).map(iniFil).join('')}</div>${xs.length > 7 ? `<details><summary class="small muted" style="cursor:pointer;padding:8px 0">Ver ${xs.length - 7} más</summary><div class="in-list">${xs.slice(7).map(iniFil).join('')}</div></details>` : ''}` : iniVacio('Nada requiere atención en este momento.') };
+}
+function iniActividad(D) {
+  const xs = [], lim = addDays(D.hoy, -INI_DIAS), q = (id) => { const n = id && profName(id); return n && n !== '—' ? n : ''; }, G = (id) => (S.groups.find((g) => g.id === id) || {}).name, casoDoc = new Set();
+  D.cases.d.forEach((c) => { casoDoc.add(c.id); xs.push({ at: c.created_at, t: `${c.solicitud_lider === 'baja' ? 'Solicitud de baja' : c.solicitud_lider === 'cambio_equipo' ? 'Solicitud de cambio de grupo' : esc(caseType(c))} <span class="muted">#${c.folio}</span>`, p: iniNom(D, c.employee_id), r: q(c.created_by), b: caseBadge(c.status), k: 'casos', ic: 'casos' }); });
+  D.docP.d.filter((d) => DOC_LIDER.includes(d.tipo) && !casoDoc.has(d.case_id)).forEach((d) => xs.push({ at: d.created_at, t: d.tipo === 'acta' ? 'Acta administrativa' : 'Carta de advertencia', p: iniNom(D, d.employee_id), b: docBadge(d.estado), k: 'documentos', ic: 'documentos' }));
+  const enTL = new Set(D.grupos.map((g) => g.id));
+  D.emps.filter((e) => e.requested_at && ['activo', 'alta_pendiente'].includes(e.status) && (!is('tl') || enTL.has(e.group_id))).forEach((e) => xs.push({ at: e.requested_at, t: 'Alta de personal', p: fullName(e), r: q(e.requested_by), b: statusBadge(e.status), k: 'personal', ic: 'personal' }));
+  D.emps.filter((e) => e.status === 'baja' && e.fecha_baja).forEach((e) => xs.push({ at: e.fecha_baja, dia: true, t: 'Baja aplicada', p: fullName(e), b: statusBadge('baja'), k: 'personal', ic: 'control_bajas' }));
+  D.cam.d.forEach((x) => xs.push({ at: x.solicitado_at, t: `Cambio de grupo${G(x.a_group) ? ' a ' + esc(G(x.a_group)) : ''}`, p: iniNom(D, x.employee_id), r: q(x.solicitado_by), b: `<span class="badge ${{ pendiente: 'b-warn', aprobado: 'b-ok' }[x.estado] || 'b-bad'}">${{ pendiente: 'Pendiente', aprobado: 'Aprobado', rechazado: 'Rechazado' }[x.estado] || esc(x.estado)}</span>`, k: 'personal', ic: 'personal' }));
+  D.mov.d.filter((x) => !/^Solicitud de baja #/.test(x.motivo || '')).forEach((x) => xs.push({ at: x.hecho_at, t: x.tipo === 'soltar' ? 'Pasó a Sin equipo' : `Se movió a ${esc(G(x.a_group) || 'otro equipo')}`, p: iniNom(D, x.employee_id), r: q(x.hecho_by), k: 'personal', ic: 'personal' }));
+  D.ret.d.forEach((x) => xs.push({ at: x.created_at, t: 'Retiro de lista solicitado', p: iniNom(D, x.employee_id), r: q(x.solicitado_by), b: '<span class="badge b-warn">Pendiente</span>', k: 'personal', ic: 'control_bajas' }));
+  const ok = xs.filter((x) => String(x.at).slice(0, 10) >= lim).sort((a, b) => String(b.at).localeCompare(String(a.at))).slice(0, 10);
+  return ok.length ? `<div class="in-list">${ok.map((x) => iniFil({ k: x.k, ic: x.ic, t: `<b>${x.t}</b>`, s: `${esc(x.p)}<br>${x.dia ? fmtDate(x.at) : fmtDateTime(x.at)}${x.r ? ' · ' + esc(x.r) : ''}`, b: x.b })).join('')}</div>` : iniVacio(`Sin movimientos en los últimos ${INI_DIAS} días.`);
+}
+// Tarjetas: primero lo importante sin leer. El contenido no viaja aquí; se pide al abrir, y al abrir se registra la lectura.
+const COM_CAT = { general: ['General', 'b-mut'], rh: ['RH', 'b-acc'], operativo: ['Operativo', 'b-ok'], importante: ['Importante', 'b-bad'] };
+const comCat = (k) => COM_CAT[k] || COM_CAT.general;
+const canCom = () => is('developer', 'director', 'rh_general', 'rh_area');   // RH y Dirección; el servidor vuelve a comprobarlo
+const comCard = (x) => `<button type="button" class="com${x.leido_at ? '' : ' nuevo'}${x.categoria === 'importante' ? ' imp' : ''}" data-com="${esc(x.id)}"><span class="row" style="gap:6px"><span class="badge ${comCat(x.categoria)[1]}">${comCat(x.categoria)[0]}</span>${x.leido_at ? '' : '<span class="com-n">Nuevo</span>'}${x.adjuntos ? `<span class="small muted">${x.adjuntos} adjunto${x.adjuntos === 1 ? '' : 's'}</span>` : ''}</span><b>${esc(x.titulo)}</b><span class="small muted">${esc(x.autor)} · ${fmtDateTime(x.publicado_at)}</span></button>`;
+function iniComunicados(D) {
+  if (!D.com.ok) return iniVacio(D.com.st === 404 ? 'Los comunicados todavía no están habilitados.' : 'No se pudieron consultar los comunicados.');
+  const pr = (x) => (x.leido_at ? 2 : 0) + (x.categoria === 'importante' ? 0 : 1), xs = D.com.d.slice().sort((a, b) => pr(a) - pr(b)).slice(0, 4), nl = D.com.d.filter((x) => !x.leido_at).length;
+  return `${xs.length ? `<div class="com-g">${xs.map(comCard).join('')}</div>` : iniVacio('No hay comunicados vigentes para ti.')}
+    <div class="row" style="margin-top:12px"><span class="small muted grow">${nl ? `${nl} sin leer` : ''}</span><button type="button" class="btn sm" data-ch>Ver todos</button>${canCom() ? '<button type="button" class="btn sm" data-ca>Administrar</button><button type="button" class="btn sm primary" data-cn>Nuevo comunicado</button>' : ''}</div>`;
+}
+function iniWidgets(D) {
+  const pe = iniPendientes(D), at = iniAtencion(D), g = is('tl') ? null : 1, ks = navViews().map(([k]) => k).filter((k) => k !== 'inicio');
+  return [
+    { id: 'resumen', t: is('tl') ? 'Mi equipo' : is('supervisor') ? 'Mis equipos' : D.rh ? 'Recursos Humanos' : 'Indicadores generales', full: 1, html: `<div class="in-ks">${iniResumen(D)}</div>` },
+    { id: 'pendientes', t: `Mis pendientes${pe.n ? ` (${pe.n})` : ''}`, crit: pe.crit, html: pe.html },
+    CFG.avisos && { id: 'comunicados', t: 'Comunicados', crit: D.com.d.some((x) => !x.leido_at && x.categoria === 'importante'), html: iniComunicados(D) },
+    !D.att.omit && { id: 'asistencia', t: 'Asistencia de hoy', html: iniAsistencia(D) },
+    g && { id: 'atencion', t: is('supervisor') ? 'Equipos que requieren atención' : D.rh ? 'Alertas administrativas' : 'Requiere atención', crit: at.crit, html: at.html },
+    { id: 'actividad', t: 'Actividad reciente', html: iniActividad(D) },
+    !is('tl', 'supervisor') && { id: 'distribucion', t: 'Personal por área', html: iniDistribucion(D) },
+    D.alta && { id: 'plantilla', t: 'Evolución de la plantilla', html: iniPlantilla(D) },
+    g && { id: 'equipos', t: 'Equipos y líderes, hoy', full: 1, html: iniEquipos(D) },
+    { id: 'accesos', t: 'Accesos directos', full: 1, html: `<div class="in-acc">${ks.map((k) => `<a class="btn sm" href="#/${k}">${icon(k, 17)}${esc(VIEWS[k].label)}</a>`).join('')}</div>` }
+  ].filter(Boolean);
+}
+// Orden guardado; un bloque nuevo que la persona no tenga en su orden aparece en su lugar original
+function iniOrdena(ws) {
+  const o = Array.isArray(PREF.d.orden) ? PREF.d.orden : []; if (!o.length) return ws;
+  const out = o.map((id) => ws.find((w) => w.id === id)).filter(Boolean); ws.forEach((w, i) => { if (!out.includes(w)) out.splice(i, 0, w); }); return out;
+}
+function iniRestaura() { prefSet({ orden: [], cerrados: [] }); INI.org = false; toast('Distribución original restaurada'); if (S.view === 'inicio' && INI.D) iniPinta(); }
+function iniPinta(foco) {
+  const box = $('#ini'), D = INI.D; if (!box || !D) return;
+  const ws = iniOrdena(iniWidgets(D)), ce = new Set(PREF.d.cerrados || []);
+  box.innerHTML = `<div class="in-bar"><span class="small muted grow">Información de las ${fmtTime(D.at)}</span>${INI.org ? '<button type="button" class="btn sm" id="in_def">Restaurar</button>' : '<button type="button" class="btn sm" id="in_re">Actualizar</button>'}<button type="button" class="btn sm${INI.org ? ' primary' : ''}" id="in_org">${INI.org ? 'Terminar' : 'Organizar'}</button></div>
+    <div class="in-g">${ws.map((w, i) => { const c = ce.has(w.id) && !w.crit; return `<section class="in-w${w.full ? ' full' : ''}${c ? ' cerrado' : ''}" data-w="${w.id}" aria-label="${esc(w.t)}"><header><h2>${esc(w.t)}</h2>${INI.org ? `<button type="button" data-mv="-1" aria-label="Subir ${esc(w.t)}"${i ? '' : ' disabled'}>↑</button><button type="button" data-mv="1" aria-label="Bajar ${esc(w.t)}"${i < ws.length - 1 ? '' : ' disabled'}>↓</button>` : ''}
+      ${w.crit ? '' : `<button type="button" class="ch" data-ce aria-expanded="${!c}" aria-label="${c ? 'Expandir' : 'Contraer'} ${esc(w.t)}">${icon('abajo', 18)}</button>`}</header><div class="in-b">${w.html}</div></section>`; }).join('')}</div>`;
+  if ($('#in_re')) $('#in_re').onclick = async (e) => { e.target.disabled = true; e.target.textContent = 'Actualizando…'; await iniTrae(); };
+  if ($('#in_def')) $('#in_def').onclick = iniRestaura;
+  $('#in_org').onclick = () => { INI.org = !INI.org; iniPinta('#in_org'); };
+  $$('[data-w]', box).forEach((s) => { const id = s.dataset.w;
+    const b = $('[data-ce]', s); if (b) b.onclick = () => { const x = new Set(PREF.d.cerrados || []); x.has(id) ? x.delete(id) : x.add(id); prefSet({ cerrados: [...x] }); iniPinta(`[data-w="${id}"] [data-ce]`); };
+    $$('[data-mv]', s).forEach((y) => y.onclick = () => { const o = ws.map((w) => w.id), i = o.indexOf(id), j = i + Number(y.dataset.mv); [o[i], o[j]] = [o[j], o[i]]; prefSet({ orden: o }); iniPinta(`[data-w="${id}"] [data-mv="${y.dataset.mv}"]`); }); });
+  $$('[data-com]', box).forEach((b) => b.onclick = () => comAbre(b.dataset.com));
+  [['ch', comHistorial], ['ca', comAdmin], ['cn', () => comForm()]].forEach(([k, f]) => { const b = $(`[data-${k}]`, box); if (b) b.onclick = () => f(); });
+  if (foco) { const x = $(foco, box); if (x) x.focus(); }
+}
+async function iniTrae() {
+  const n = ++INI.seq, uid = S.me.id;
+  try {
+    const D = await iniCarga(); if (n !== INI.seq || S.view !== 'inicio' || !S.me || S.me.id !== uid) return;
+    INI.D = D; iniPinta();
+    if (D.cases.ok) updateCaseBadge(iniAbiertos(D).filter(pendingForMe).length);
+  } catch (e) {
+    if (n !== INI.seq || !$('#ini')) return;
+    $('#ini').innerHTML = `<div class="notice n-bad">No se pudo cargar el resumen: ${esc(e.message)}</div><button type="button" class="btn" id="in_x" style="margin-top:10px">Reintentar</button>`; $('#in_x').onclick = () => iniTrae();
+  }
+}
+async function viewInicio() {
+  const h = new Date().getHours(), sal = h >= 5 && h < 12 ? 'Buenos días' : h >= 12 && h < 19 ? 'Buenas tardes' : 'Buenas noches';
+  INI.D = null; INI.org = false;
+  $('#view').innerHTML = `<section class="in-hero"><div><div class="fe">${esc(new Intl.DateTimeFormat('es-MX', { weekday: 'long', day: 'numeric', month: 'long', year: 'numeric' }).format(new Date()))}</div><h1>${sal}, ${esc(String(S.me.full_name || '').trim().split(/\s+/)[0])}</h1>
+    <p>${is('tl') ? 'Te damos la bienvenida. Así va tu equipo hoy.' : is('supervisor') ? 'Te damos la bienvenida. Así van tus equipos hoy.' : 'Te damos la bienvenida. Esto es lo que ocurre hoy.'}</p></div>${CFG.clima ? '<div class="wx" id="wx" aria-label="Clima"></div>' : ''}</section>
+    <div id="mfaAv"></div><div id="ini" aria-live="off"><div class="in-g"><div class="sk full" style="grid-column:1/-1"></div><div class="sk"></div><div class="sk"></div></div></div>`;
+  wxPinta(); wxActualiza(); mfaAviso();
+  await iniTrae();
+}
+
+
+// ───────────────────────── Comunicados ─────────────────────────
+// Publican RH y Dirección; los demás solo leen. El alcance lo decide el servidor: aquí nunca llega un comunicado ajeno.
+const COM_EST = { borrador: ['Borrador', 'b-mut'], programado: ['Programado', 'b-acc'], vigente: ['Publicado', 'b-ok'], vencido: ['Finalizado', 'b-mut'], retirado: ['Retirado', 'b-bad'] };
+const COM_ACC = { creado: 'Creado', editado: 'Editado', publicado: 'Publicado', programado: 'Programado', retirado: 'Retirado' };
+const comEmpresa = () => is('developer', 'director') || (is('rh_general') && S.areas.filter((a) => a.active).every((a) => S.myAreas.includes(a.id)));
+const comAreas = () => S.areas.filter((a) => a.active && a.requiere_lista !== false && (is('developer', 'director') || S.myAreas.includes(a.id)));
+const comPara = (x) => x.alcance === 'empresa' ? 'Toda la empresa' : x.alcance === 'area' ? 'Área: ' + (x.areas || []).map(areaName).join(', ') : 'Equipos: ' + (x.equipos || []).map(groupName).join(', ');
+const comAdj = (xs) => xs.length ? `<div class="eyebrow" style="margin:16px 0 6px">Archivos adjuntos</div><div class="list">${xs.map((f, i) => `<button type="button" class="item" data-adj="${i}"><span class="fic">${fileIcon(f.tipo)}</span><span class="grow">${esc(f.nombre)}<br><span class="small muted">${fmtSize(f.tam)}</span></span></button>`).join('')}</div>` : '';
+function comAdjWire(el, xs) { $$('[data-adj]', el).forEach((b) => b.onclick = async () => { const w = window.open('', '_blank'); try { const u = await storageUrl('comunicados', xs[+b.dataset.adj].path); if (w) { w.opener = null; w.location = u; } else location.href = u; } catch (e) { if (w) w.close(); toast(e.message, true); } }); }
+async function comAbre(id) {
+  let x; try { x = await rpc('comunicado_abrir', { p_id: id }); } catch (e) { return toast(e.status === 404 ? 'Ese comunicado ya no está disponible para ti.' : e.message, true); }
+  const it = INI.D && INI.D.com.d.find((y) => y.id === id); if (it && !it.leido_at) { it.leido_at = x.leido_at; if (S.view === 'inicio') iniPinta(); }
+  avTrae();
+  const m = modal({ title: x.titulo, wide: true, body: `<div class="row" style="gap:8px;margin-bottom:12px"><span class="badge ${comCat(x.categoria)[1]}">${comCat(x.categoria)[0]}</span><span class="small muted">${esc(x.autor)} · ${fmtDateTime(x.publicado_at)}${x.vence_at ? ' · vigente hasta ' + fmtDateTime(x.vence_at) : ''}</span></div><div class="com-t">${esc(x.contenido)}</div>${comAdj(x.adjuntos)}`, actions: [{ label: 'Listo', cls: 'primary' }] });
+  comAdjWire(m.el, x.adjuntos);
+}
+async function comHistorial() {
+  const m = modal({ title: 'Comunicados', wide: true, body: '<div class="empty">Cargando…</div>', actions: [{ label: 'Cerrar' }] });
+  try {
+    const xs = await rpc('comunicados_mios', { p_todo: true });
+    m.mb.innerHTML = xs.length ? `<input class="inp" type="search" id="chq" placeholder="Buscar por título o autor" aria-label="Buscar comunicados" style="width:100%;margin-bottom:12px"><div class="com-g">${xs.map(comCard).join('')}</div>` : iniVacio('No has recibido comunicados.');
+    $$('[data-com]', m.el).forEach((b) => b.onclick = () => { m.close(); comAbre(b.dataset.com); });
+    if (xs.length) $('#chq', m.el).oninput = (e) => { const q = norm(e.target.value); $$('[data-com]', m.el).forEach((b, i) => { b.hidden = !!q && !norm(xs[i].titulo + ' ' + xs[i].autor).includes(q); }); };
+  } catch (e) { m.mb.innerHTML = `<div class="notice n-bad">${esc(e.message)}</div>`; }
+}
+async function comAdmin() {
+  const m = modal({ title: 'Administrar comunicados', wide: true, body: '<div class="empty">Cargando…</div>', actions: [{ label: 'Cerrar' }, { label: 'Nuevo comunicado', cls: 'primary', run: () => { setTimeout(() => comForm(), 0); } }] });
+  try {
+    const xs = await rpc('comunicados_admin');
+    m.mb.innerHTML = xs.length ? `<div class="scrollx"><table class="tbl"><thead><tr><th>Título</th><th>Destinatarios</th><th>Estado</th><th>Lecturas</th><th></th></tr></thead><tbody>${xs.map((x, i) => `<tr><td><b>${esc(x.titulo)}</b><br><span class="small muted">${comCat(x.categoria)[0]} · ${esc(x.autor)} · ${fmtDateTime(x.inicia_at || x.created_at)}</span></td><td class="small">${esc(comPara(x))}</td><td><span class="badge ${COM_EST[x.situacion][1]}">${COM_EST[x.situacion][0]}</span></td><td>${['borrador', 'programado'].includes(x.situacion) ? '<span class="muted">Sin publicar</span>' : `${x.leidos} de ${x.total}`}</td><td><button type="button" class="btn sm" data-cd="${i}">Abrir</button></td></tr>`).join('')}</tbody></table></div>` : iniVacio('Todavía no hay comunicados.');
+    $$('[data-cd]', m.el).forEach((b) => b.onclick = () => { m.close(); comDetalle(xs[+b.dataset.cd].id); });
+  } catch (e) { m.mb.innerHTML = `<div class="notice n-bad">${esc(e.message)}</div>`; }
+}
+async function comDetalle(id) {
+  let x; try { x = await rpc('comunicado_detalle', { p_id: id }); } catch (e) { return toast(e.message, true); }
+  const pub = !['borrador', 'programado'].includes(x.situacion), acts = [{ label: 'Cerrar' }];
+  if (x.editable && x.situacion !== 'retirado') {
+    acts.push({ label: x.situacion === 'borrador' ? 'Descartar borrador' : 'Retirar', cls: 'danger', run: () => { setTimeout(() => simpleCaseAction('Retirar comunicado', [{ k: 'm', label: 'Motivo', type: 'textarea', req: true, full: true }], (v) => rpc('comunicado_retirar', { p_id: id, p_motivo: v.m }), () => { comRefresca(); comDetalle(id); }, 'Deja de mostrarse a sus destinatarios. Se conserva con sus lecturas y su historial.'), 0); } });
+    acts.push({ label: 'Editar', cls: 'primary', run: () => { setTimeout(() => comForm(x), 0); } });
+  }
+  const m = modal({ title: x.titulo, wide: true, actions: acts, body: `<div class="row" style="gap:8px"><span class="badge ${COM_EST[x.situacion][1]}">${COM_EST[x.situacion][0]}</span><span class="badge ${comCat(x.categoria)[1]}">${comCat(x.categoria)[0]}</span></div>
+    <div class="kv" style="margin:12px 0"><span>Autor</span><span>${esc(x.autor)}</span><span>Destinatarios</span><span>${esc(comPara(x))}</span><span>Inicio</span><span>${x.inicia_at ? fmtDateTime(x.inicia_at) : 'Sin programar'}</span><span>Vigencia</span><span>${x.vence_at ? 'Hasta ' + fmtDateTime(x.vence_at) : 'Sin fecha de fin'}</span></div>
+    <div class="com-t">${esc(x.contenido)}</div>${comAdj(x.adjuntos)}
+    ${pub ? `<div class="eyebrow" style="margin:18px 0 6px">Lecturas: ${x.lecturas.filter((l) => l.leido_at).length} de ${x.lecturas.length}</div><div class="scrollx"><table class="tbl"><thead><tr><th>Destinatario</th><th>Rol</th><th>Lectura</th></tr></thead><tbody>${x.lecturas.map((l) => `<tr><td>${esc(l.nombre)}</td><td>${esc(ROLES[l.rol] || l.rol)}</td><td>${l.leido_at ? fmtDateTime(l.leido_at) : '<span class="muted">Sin leer</span>'}</td></tr>`).join('')}</tbody></table></div>` : ''}
+    <div class="eyebrow" style="margin:18px 0 6px">Historial</div><div class="small">${x.eventos.map((v) => `<div style="padding:4px 0"><b>${COM_ACC[v.accion] || esc(v.accion)}</b> · ${esc(v.por)} · ${fmtDateTime(v.at)}${v.detalle ? `<br><span class="muted">${esc(v.detalle)}</span>` : ''}</div>`).join('')}</div>` });
+  comAdjWire(m.el, x.adjuntos);
+}
+const comRefresca = () => { if (S.view === 'inicio') iniTrae(); };
+const mxLocal = (iso) => iso ? new Intl.DateTimeFormat('sv-SE', { timeZone: TZ, year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' }).format(new Date(iso)).replace(' ', 'T') : '';
+const comIso = (v) => v ? new Date(v + ':00-06:00').toISOString() : null;   // Ciudad de México: UTC−6 todo el año
+function comForm(x) {
+  const id = x ? x.id : newId(), adj = x ? x.adjuntos.slice() : [], pub = !!x && !['borrador', 'programado'].includes(x.situacion), areas = comAreas(), gs = S.groups.filter((g) => g.active && !g.es_bolsa && g.tl_id && areas.some((a) => a.id === g.area_id));
+  const alc = [comEmpresa() && ['empresa', 'Toda la empresa'], ['area', 'Por área'], ['equipo', 'Por equipo']].filter(Boolean);
+  const f = [{ k: 'titulo', label: 'Título', req: true, full: true, val: x ? x.titulo : '' }, { k: 'contenido', label: 'Contenido', type: 'textarea', req: true, full: true, val: x ? x.contenido : '' },
+    { k: 'categoria', label: 'Categoría', type: 'select', val: x ? x.categoria : 'general', options: Object.entries(COM_CAT).map(([k, v]) => [k, v[0]]) }, { k: 'alcance', label: 'Destinatarios', type: 'select', val: x ? x.alcance : alc[0][0], options: alc }];
+  const g = [{ k: 'inicia', label: 'Publicar el', type: 'datetime-local', val: x && x.inicia_at ? mxLocal(x.inicia_at) : '', hint: 'Vacío: se publica de inmediato.' }, { k: 'vence', label: 'Vigente hasta', type: 'datetime-local', val: x && x.vence_at ? mxLocal(x.vence_at) : '', hint: 'Vacío: sin fecha de fin.' }];
+  const chk = (n, xs, on) => xs.map(([v, l]) => `<label class="pref"><input type="checkbox" name="${n}" value="${v}"${on.includes(v) ? ' checked' : ''}>${esc(l)}</label>`).join('');
+  const fb = fileBox('com_adj', { title: 'Adjuntos', hint: 'Imágenes, PDF o documentos de Office · hasta 5 MB cada uno · máximo 5', accept: 'image/*,.pdf,.docx,.xlsx,.pptx', ok: (y) => /\.(png|jpe?g|webp|gif|pdf|docx|xlsx|pptx)$/i.test(y.name), max: 5, maxSize: 5 * 1048576 });
+  const guarda = (borrador) => async ({ el, btn }) => {
+    const v = { ...readFields(el, f), ...readFields(el, g) }, sel = (n) => $$(`input[name=${n}]:checked`, el).map((y) => y.value);
+    if (v.titulo.length > 140) throw new Error('El título admite hasta 140 caracteres.');
+    const d = { id, titulo: v.titulo, contenido: v.contenido, categoria: v.categoria, alcance: v.alcance, areas: v.alcance === 'area' ? sel('ca') : [], equipos: v.alcance === 'equipo' ? sel('ce') : [], inicia_at: comIso(v.inicia), vence_at: comIso(v.vence), borrador };
+    if (v.alcance === 'area' && !d.areas.length) throw new Error('Elige al menos un área.');
+    if (v.alcance === 'equipo' && !d.equipos.length) throw new Error('Elige al menos un equipo.');
+    if (d.vence_at && d.vence_at <= (d.inicia_at || new Date().toISOString())) throw new Error('La vigencia debe terminar después del inicio.');
+    if (adj.length + fb.files.length > 5) throw new Error('Máximo 5 adjuntos.');
+    const t = btn.textContent;
+    try { while (fb.files.length) { const y = fb.files[0]; btn.textContent = 'Subiendo ' + y.name + '…'; const path = `${id}/${newId()}.${y.name.split('.').pop().toLowerCase()}`; await storageUpload('comunicados', path, y); adj.push({ nombre: y.name.slice(0, 160), path, tipo: mimeOf(y), tam: y.size }); fb.files.shift(); } } finally { btn.textContent = t; }
+    const r = await rpc('comunicado_guardar', { p: { ...d, adjuntos: adj } });
+    toast({ borrador: 'Borrador guardado', programado: 'Comunicado programado', vigente: pub ? 'Cambios guardados' : 'Comunicado publicado' }[r.situacion] || 'Comunicado guardado'); comRefresca();
+  };
+  const m = modal({ title: x ? 'Editar comunicado' : 'Nuevo comunicado', wide: true, body: `${pub ? '<div class="notice n-info">Ya está publicado. Al guardar no se vuelve a avisar a quien ya fue notificado.</div>' : ''}${fieldsHtml(f)}
+    <div id="com_area" style="margin-top:10px">${chk('ca', areas.map((a) => [a.id, a.name]), x ? x.areas : [])}</div>
+    <div id="com_equipo" style="margin-top:10px;display:grid;grid-template-columns:repeat(auto-fill,minmax(240px,1fr))">${chk('ce', gs.map((y) => [y.id, `${areaName(y.area_id)} · ${groupLabel(y)} (${profName(y.tl_id)})`]), x ? x.equipos : [])}</div>
+    ${fieldsHtml(g)}<div id="com_ya"></div>${fb.html}`,
+    actions: [{ label: 'Cancelar' }, ...(pub ? [] : [{ label: 'Guardar borrador', run: guarda(true) }]), { label: pub ? 'Guardar cambios' : 'Publicar', cls: 'primary', run: guarda(false) }] });
+  const el = m.el, ver = () => { const k = $('#f_alcance', el).value; $('#com_area', el).hidden = k !== 'area'; $('#com_equipo', el).style.display = k === 'equipo' ? 'grid' : 'none'; };
+  const ya = () => { $('#com_ya', el).innerHTML = adj.map((y, i) => `<div class="fitem"><span class="fic">${fileIcon(y.tipo)}</span><span class="grow"><b>${esc(y.nombre)}</b></span><button type="button" class="x" data-qa="${i}" aria-label="Quitar ${esc(y.nombre)}">×</button></div>`).join(''); $$('[data-qa]', el).forEach((b) => b.onclick = () => { adj.splice(+b.dataset.qa, 1); ya(); }); };
+  $('#f_alcance', el).onchange = ver; ver(); ya(); fb.wire(el);
+}
+
+// ───────────────────────── Campana ─────────────────────────
+// La campana conserva todos los avisos de la persona. Las preferencias solo deciden cuáles llegan además como notificación del dispositivo.
+const AV = { ok: false, xs: [] };
+const AV_PR = { critica: ['Crítica', 'b-bad'], importante: ['Importante', 'b-warn'], informativa: ['Informativa', 'b-mut'] };
+const avCampana = () => `<button type="button" class="btn sm bell" aria-label="Notificaciones" hidden>${icon('campana', 18)}<span class="cnt" hidden></span></button>`;
+function avPinta() { const n = AV.xs.filter((x) => !x.leido_at).length; $$('.bell').forEach((b) => { b.hidden = !AV.ok; const c = $('.cnt', b); c.hidden = !n; c.textContent = n > 99 ? '99+' : n; b.setAttribute('aria-label', n ? `Notificaciones, ${n} sin leer` : 'Notificaciones'); }); }
+async function avTrae() {
+  const uid = S.me && S.me.id; if (!uid) return;
+  try { const xs = await rpc('avisos_mios'); if (!S.me || S.me.id !== uid) return; AV.xs = xs; AV.ok = true; } catch (e) { if (e.status === 404) AV.ok = false; }
+  avPinta();
+}
+function avInicia() { AV.xs = []; AV.ok = false; if (!CFG.avisos) return; avTrae(); puSincroniza(); }
+setInterval(() => { if (S.me && AV.ok && !document.hidden) avTrae(); }, 45000);
+async function avPanel() {
+  await avTrae();
+  const pend = AV.xs.some((x) => !x.leido_at), marca = (ids) => rpc('avisos_leer', { p_ids: ids }).then(avTrae).catch((e) => toast(e.message, true));
+  const m = modal({ title: 'Notificaciones', body: AV.xs.length ? AV.xs.map((x) => `<button type="button" class="av${x.leido_at ? ' leido' : ''}" data-av="${esc(x.id)}"><span class="in-nu${x.leido_at ? ' leido' : ''}"></span><span class="grow"><b>${esc(x.titulo)}</b><br><span class="small muted">${fmtDateTime(x.created_at)}${x.leido_at ? '' : ' · sin leer'}</span></span><span class="badge ${AV_PR[x.prioridad][1]}">${AV_PR[x.prioridad][0]}</span></button>`).join('') : iniVacio('No tienes notificaciones.'),
+    actions: [{ label: 'Preferencias', run: () => { setTimeout(() => { openCuenta(); const s = $('#cta_no'); if (s) s.scrollIntoView({ block: 'center' }); }, 0); } }, ...(pend ? [{ label: 'Marcar todas como leídas', run: () => marca(null) }] : []), { label: 'Cerrar' }] });
+  $$('[data-av]', m.el).forEach((b) => b.onclick = () => { const x = AV.xs.find((y) => y.id === b.dataset.av); m.close(); marca([x.id]); avIr(x.url); });
+}
+// Solo rutas internas de la app
+function avIr(url) { const h = String(url || '').match(/#\/[\w/-]*$/); if (!h) return; if (location.hash === h[0]) route(); else location.hash = h[0]; }
+
+// ───────────────────────── Notificaciones del dispositivo (Web Push) ─────────────────────────
+// Usa el mismo Service Worker de la app instalada. El permiso se pide solo cuando la persona toca «Activar».
+const AV_CAT = { solicitudes: 'Solicitudes', resoluciones: 'Respuestas a tus solicitudes', incidencias: 'Incidencias', movimientos: 'Movimientos de personal', documentos: 'Documentos', comunicados: 'Comunicados' };
+const puSoporta = () => window.isSecureContext && 'serviceWorker' in navigator && 'PushManager' in window && 'Notification' in window;
+const puReg = () => navigator.serviceWorker.getRegistration();
+const puSub = async () => { if (!puSoporta()) return null; const r = await puReg(); return r ? r.pushManager.getSubscription() : null; };
+const puIOS = () => /iPhone|iPad|iPod/.test(navigator.userAgent) && !(navigator.standalone || matchMedia('(display-mode: standalone)').matches);
+function puNombre() { const u = navigator.userAgent, so = /Android/.test(u) ? 'Android' : /iPhone|iPad/.test(u) ? 'iPhone o iPad' : /Windows/.test(u) ? 'Windows' : /Mac OS/.test(u) ? 'Mac' : 'Otro equipo'; return `${so} · ${/Edg\//.test(u) ? 'Edge' : /Firefox\//.test(u) ? 'Firefox' : /Chrome\//.test(u) ? 'Chrome' : /Safari\//.test(u) ? 'Safari' : 'Navegador'}`; }
+const puBytes = (s) => Uint8Array.from(atob(s.replace(/-/g, '+').replace(/_/g, '/')), (c) => c.charCodeAt(0));
+async function puActiva() {
+  if (await Notification.requestPermission() !== 'granted') throw new Error(Notification.permission === 'denied' ? 'El navegador tiene bloqueadas las notificaciones de esta página. Permítelas en la configuración del sitio y vuelve a intentar.' : 'No se activaron: el permiso no se concedió.');
+  if (!await puReg()) await navigator.serviceWorker.register('sw.js', { updateViaCache: 'none' });
+  const reg = await navigator.serviceWorker.ready, k = puBytes(await rpc('push_clave')); let s = await reg.pushManager.getSubscription();
+  if (s) { const o = new Uint8Array(s.options.applicationServerKey || []); if (o.length !== k.length || o.some((b, i) => b !== k[i])) { await s.unsubscribe(); s = null; } }
+  if (!s) try { s = await reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: k }); } catch { throw new Error('Este navegador no pudo registrarse en su servicio de notificaciones. Revisa la conexión o prueba con otro navegador.'); }
+  await rpc('push_registrar', { p_sub: s.toJSON(), p_nombre: puNombre() }); prefSet({ push: true });
+}
+async function puDesactiva() { const s = await puSub().catch(() => null); if (s) { await rpc('push_revocar', { p_endpoint: s.endpoint }); await s.unsubscribe(); } prefSet({ push: false }); }
+// Al salir se corta el vínculo entre esta cuenta y el dispositivo; la preferencia queda para volver a enlazarlo al entrar
+async function puSuelta() { try { const s = await puSub(); if (s) { await rpc('push_revocar', { p_endpoint: s.endpoint }).catch(() => {}); await s.unsubscribe(); } } catch { /* sin soporte */ } }
+async function puSincroniza() {
+  if (!puSoporta()) return; const uid = PREF.uid;
+  try {
+    let s = await puSub(); if (s && !(await rpc('push_mio', { p_endpoint: s.endpoint })) && !PREF.d.push) { await s.unsubscribe(); return; }   // era de otra cuenta
+    if (PREF.uid === uid && PREF.d.push && Notification.permission === 'granted') await puActiva();
+  } catch { /* sin conexión o todavía no habilitado */ }
+}
+if ('serviceWorker' in navigator) navigator.serviceWorker.addEventListener('message', (e) => { const d = e.data || {}; if (!S.me) return; if (d.tipo === 'aviso') avTrae(); if (d.tipo === 'ir') { avTrae(); avIr(d.url); } });
+async function noPinta(box, msg) {
+  if (!box) return;
+  let pr, dv = [], s = null;
+  try { pr = await rpc('avisos_preferencias'); s = await puSub().catch(() => null); dv = await rpc('push_dispositivos', { p_endpoint: s ? s.endpoint : null }); }
+  catch (e) { box.innerHTML = `<div class="small muted">${e.status === 404 ? 'Las notificaciones todavía no están habilitadas.' : esc(e.message)}</div>`; return; }
+  const aqui = dv.some((d) => d.actual), ios = puIOS(), si = puSoporta() && !ios;
+  box.innerHTML = `<div class="small muted">Recibe un aviso en este dispositivo aunque la app esté cerrada. El texto es general: no incluye nombres, motivos ni sueldos. Puedes desactivarlo cuando quieras.</div>
+    ${msg ? `<div class="notice ${msg[1] ? 'n-bad' : 'n-info'}" role="status">${esc(msg[0])}</div>` : ''}
+    ${ios ? '<div class="notice n-info">En iPhone y iPad: abre el menú Compartir, elige «Agregar a inicio» y activa las notificaciones desde la app instalada.</div>' : si ? `<div class="row"><button type="button" class="btn sm${aqui ? '' : ' primary'}" id="no_a">${aqui ? 'Desactivar en este dispositivo' : 'Activar notificaciones de Enterprise HR'}</button>${aqui ? '<button type="button" class="btn sm" id="no_t">Enviar una prueba</button>' : ''}</div>` : '<div class="notice n-info">Este navegador no permite notificaciones del sistema. Seguirás viendo los avisos en la campana.</div>'}
+    ${dv.length ? `<div class="list">${dv.map((d) => `<div class="item"><span class="grow"><b>${esc(d.nombre)}</b>${d.actual ? ' <span class="badge b-ok">Este dispositivo</span>' : ''}<br><span class="small muted">Activado ${fmtDateTime(d.created_at)}</span></span><button type="button" class="btn sm danger" data-dv="${esc(d.id)}">Quitar</button></div>`).join('')}</div>` : ''}
+    <div><b class="small">Qué avisar en el dispositivo</b>${Object.entries(AV_CAT).map(([k, l]) => `<label class="pref"><input type="checkbox" data-pc="${k}"${pr[k] === false ? '' : ' checked'}>${l}</label>`).join('')}<div class="small muted">Lo que apagues aquí sigue apareciendo en la campana.</div></div>`;
+  const hace = (sel, fn) => { const b = $(sel, box); if (b) b.onclick = async () => { b.disabled = true; let r; try { r = [await fn(), false]; } catch (e) { r = [e.message, true]; } if (document.body.contains(box)) noPinta(box, r); }; };
+  hace('#no_a', aqui ? async () => { await puDesactiva(); return 'Notificaciones desactivadas en este dispositivo.'; } : async () => { await puActiva(); return 'Notificaciones activadas en este dispositivo.'; });
+  hace('#no_t', async () => { const r = await rpc('push_prueba', { p_endpoint: s.endpoint }); if (!r.ok) throw new Error('El servicio de notificaciones no aceptó el envío' + (r.status ? ` (${r.status})` : '') + '.'); return 'El servicio de notificaciones aceptó el envío. Debe aparecer en unos segundos.'; });
+  $$('[data-dv]', box).forEach((b) => b.onclick = async () => { b.disabled = true; try { const d = dv.find((y) => y.id === b.dataset.dv); if (d.actual) await puDesactiva(); else await rpc('push_revocar', { p_id: d.id }); noPinta(box, ['Dispositivo quitado.', false]); } catch (e) { noPinta(box, [e.message, true]); } });
+  $$('[data-pc]', box).forEach((c) => c.onchange = async () => { c.disabled = true; try { await rpc('avisos_preferencias', { p: { [c.dataset.pc]: c.checked } }); } catch (e) { c.checked = !c.checked; toast(e.message, true); } c.disabled = false; });
+}
+
 
 function changePassword() {
   const fields = [{ k: 'p0', label: 'Contraseña actual', type: 'password', req: true, ac: 'current-password', full: true }, { k: 'p1', label: 'Contraseña nueva', type: 'password', req: true, ac: 'new-password', full: true, hint: 'Mínimo 10 caracteres' }, { k: 'p2', label: 'Repite la contraseña', type: 'password', req: true, ac: 'new-password', full: true }];
@@ -741,7 +1283,7 @@ async function viewLista() {
   if (!LS.fecha) LS.fecha = todayMX();
   const g = groups.find((x) => x.id === LS.group);
   const [emps, day, desc, sinEq] = await Promise.all([
-    db('employees').select('id,nombre,apellido_paterno,apellido_materno,puesto,group_id,area_id,status,origen,fecha_ingreso').eq('group_id', g.id).in('status', ['activo', 'alta_pendiente']).get(),
+    db('employees').select('id,nombre,apellido_paterno,apellido_materno,puesto,group_id,area_id,status,origen,fecha_ingreso,user_id').eq('group_id', g.id).in('status', ['activo', 'alta_pendiente']).get(),
     db('attendance_days').eq('group_id', g.id).eq('fecha', LS.fecha).get(),
     db('grupo_descansos').eq('group_id', g.id).gte('fecha', addDays(todayMX(), -1)).is('cancelado_at', 'null').order('fecha').get().catch(() => []),
     is('tl', 'supervisor', 'rh_general', 'rh_area', 'developer') ? rpc('sin_equipo').catch(() => []) : Promise.resolve([])
@@ -770,7 +1312,7 @@ async function viewLista() {
   // Vacaciones aprobadas que cubren este día: se registran solas (mañana) y no se pueden cambiar
   const vacs = ids.length ? await db('vacaciones').select('employee_id,fechas').in('employee_id', ids).eq('estado', 'aprobada').eq('tipo', 'disfrute').get().catch(() => []) : [];
   const vac = new Set(vacs.filter((x) => (x.fechas || []).includes(LS.fecha)).map((x) => x.employee_id));
-  const falta = [...vac].filter((id) => !recM[id]);
+  const falta = [...vac].filter((id) => !recM[id] && !emps.some((e) => e.id === id && esYo(e)));
   if (falta.length && !lockedDay && LS.fecha <= todayMX()) {
     try { (await db('attendance').insert(falta.map((id) => ({ employee_id: id, fecha: LS.fecha, turno: 'manana', status: null, aviso: null, incidencia: 'vacaciones', comentario: 'Vacaciones autorizadas por RH', incidencias: [] })), { onConflict: 'employee_id,fecha,turno' })).forEach((r) => { recM[r.employee_id] = r; }); } catch { /* lo registra el pase normal */ }
   }
@@ -850,7 +1392,7 @@ function cierreCard(e, st, locked) {
       const pct = v != null && goal ? Math.round(v * 100 / goal) : null;
       return `<label class="field">${esc(x.label)} <span style="font-weight:400">${goal ? `meta ${goal}` : 'sin meta'}${pct != null ? ` · <b style="color:${pct >= 100 ? 'var(--ok)' : pct >= 80 ? 'var(--warn)' : 'var(--bad)'}">${pct}%</b>` : ''}</span>
         <input type="number" inputmode="numeric" min="0" step="1" data-met="${esc(x.key)}" value="${v ?? ''}" placeholder="0"${dis}></label>`; }).join('')}</div>` : '';
-  const salBtn = presenteManana(m) && !st.cob ? `<button type="button" class="btn sm${salida ? ' on-warn' : ''}" data-salida aria-pressed="${salida}"${dis}>${salida ? '✓ Salida anticipada' : 'Salida anticipada'}</button>` : '';
+  const salBtn = presenteManana(m) && !st.cob && !esYo(e) ? `<button type="button" class="btn sm${salida ? ' on-warn' : ''}" data-salida aria-pressed="${salida}"${dis}>${salida ? '✓ Salida anticipada' : 'Salida anticipada'}</button>` : '';
   const ok = req && actCompleta(a, st), parcial = req && a && !ok && Object.keys(a.valores || {}).length;
   return `<div class="person cierre" data-id="${e.id}">
     <div class="ph" style="cursor:default">
@@ -892,7 +1434,7 @@ async function salidaAnticipada(id, st, redraw, btn) {
   const t = st.recT[id], on = !(t && t.status === 'salida');
   if (btn) btn.disabled = true;
   try {
-    const [saved] = await db('attendance').insert([{ employee_id: id, fecha: LS.fecha, turno: 'tarde', status: on ? 'salida' : 'asistio', aviso: null, incidencia: null, comentario: null, incidencias: [] }], { onConflict: 'employee_id,fecha,turno' });
+    const [saved] = await db('attendance').insert([{ employee_id: id, fecha: st.fecha || LS.fecha, turno: 'tarde', status: on ? 'salida' : 'asistio', aviso: null, incidencia: null, comentario: null, incidencias: [] }], { onConflict: 'employee_id,fecha,turno' });
     st.recT[id] = saved; toast(on ? 'Salida anticipada registrada' : 'Salida anticipada quitada');
   } catch (e) { toast(e.message, true); }
   redraw();
@@ -907,8 +1449,8 @@ function renderLista(st, groups) {
   st.locked = locked;
   // Cierre: se captura la actividad de quien trabajó ese día (no se vuelve a pasar asistencia)
   const reqAct = tarde ? emps.filter((e) => cierreRequiere(e, st)) : [];
-  const done = tarde ? reqAct.filter((e) => actCompleta(st.act[e.id], st)).length : emps.filter((e) => rec[e.id]).length;
-  const total = tarde ? reqAct.length : emps.length, pct = total ? Math.round(done * 100 / total) : 100;
+  const done = tarde ? reqAct.filter((e) => actCompleta(st.act[e.id], st)).length : emps.filter((e) => rec[e.id] && !esYo(e)).length;
+  const total = tarde ? reqAct.length : emps.filter((e) => !esYo(e)).length, pct = total ? Math.round(done * 100 / total) : 100;
   const diffs = 0;
   const multiArea = new Set(groups.map((x) => x.area_id)).size > 1;
   const sentAt = tarde ? d.sent_pm_at : d.sent_at, sentBy = tarde ? d.sent_pm_by : d.sent_by;
@@ -917,7 +1459,7 @@ function renderLista(st, groups) {
   v.innerHTML = `
   <div class="att-head">
     <div class="row" style="justify-content:space-between">
-      <div><div class="eyebrow" style="color:#A9B6C2">${esc(areaName(g.area_id))}${g.tl_id ? (lider ? ' · Supervisor ' : ' · TL ') + esc(profName(g.tl_id)) : lider ? ' · Supervisión' : ''}</div><div style="font-size:20px;font-weight:700">${lider ? 'Pase de lista de líderes' : 'Pase de lista'}</div></div>
+      <div><div class="eyebrow" style="color:var(--nav-mut)">${esc(areaName(g.area_id))}${g.tl_id ? (lider ? ' · Supervisor ' : ' · TL ') + esc(profName(g.tl_id)) : lider ? ' · Supervisión' : ''}</div><div style="font-size:20px;font-weight:700">${lider ? 'Pase de lista de líderes' : 'Pase de lista'}</div></div>
       <input type="date" id="lf_date" value="${LS.fecha}" max="${todayMX()}" aria-label="Fecha" class="mono">
     </div>
     ${groups.length > 1 ? `<select id="lf_group" aria-label="Grupo">${groups.map((x) => `<option value="${x.id}"${x.id === g.id ? ' selected' : ''}>${multiArea ? esc(areaName(x.area_id)) + ' · ' : ''}${esc(groupLabel(x))}${x.tl_id && !is('tl') ? ' — ' + esc(profName(x.tl_id)) : ''}</option>`).join('')}</select>` : `<div style="font-weight:600">${esc(groupLabel(g))}</div>`}
@@ -938,7 +1480,7 @@ function renderLista(st, groups) {
   ${sinLista(g.area_id) ? '<div class="notice n-info" style="margin-bottom:10px"><b>Esta área no requiere pase de lista.</b> Se les paga completo; registra aquí solo las faltas, permisos o incidencias cuando ocurran. No hace falta enviar.</div>' : ''}
   ${total && !locked && !tarde && !sinLista(g.area_id) ? `<div class="row" style="margin-bottom:10px"><button class="btn ghost grow" id="allok"${done === total ? ' disabled' : ''}>${st.cob ? 'Marcar pendientes como “Presente”' : 'Marcar pendientes como “Asistencia”'}</button></div>` : ''}
   ${tarde ? `<div class="notice n-info" style="margin-bottom:10px">${st.metrics.length ? `Al final del día captura la actividad de cada persona que trabajó (${st.metrics.map((m) => esc(m.label.toLowerCase())).join(', ')}). La asistencia ya quedó en el pase de la mañana; aquí solo marca <b>Salida anticipada</b> si alguien se fue antes.` : 'Esta área no tiene indicadores de actividad: revisa si alguien tuvo salida anticipada y envía el cierre.'}</div>` : ''}
-  <div class="list" id="people">${emps.length ? emps.map((e) => tarde ? cierreCard(e, st, locked) : st.cob ? personCardCob(e, st) : personCard(e, rec[e.id], fx[e.id], locked, null, st.vac && st.vac.has(e.id), (st.rets || []).find((x) => x.employee_id === e.id), st.recT[e.id])).join('') : `<div class="card empty">${lider ? 'Aún no hay líderes en este grupo. Asígnalos desde Personal (grupo “Líderes”).' : 'No hay personal activo en este grupo.'}</div>`}</div>
+  <div class="list" id="people">${emps.length ? emps.map((e) => tarde ? cierreCard(e, st, locked) : st.cob ? personCardCob(e, st) : personCard(e, rec[e.id], fx[e.id], locked || esYo(e), null, st.vac && st.vac.has(e.id), (st.rets || []).find((x) => x.employee_id === e.id), st.recT[e.id])).join('') : `<div class="card empty">${lider ? 'Aún no hay líderes en este grupo. Asígnalos desde Personal (grupo “Líderes”).' : 'No hay personal activo en este grupo.'}</div>`}</div>
   ${(st.retirados || []).length ? `<div class="card pad small" style="margin-top:10px"><b>Retiro solicitado (${st.retirados.length})</b> · ya no aparecen en la lista:<br>${st.retirados.map((x) => `${esc(fullName(x.e))} · último día ${fmtDate(x.ultimo_dia)} (${esc(x.motivo)})`).join('<br>')}<div class="muted" style="margin-top:4px">Nómina les paga hasta su último día. Daniel aplica la baja o RH la rechaza.</div></div>` : ''}
   ${canAddToList(g) && !lockedDay && !tarde ? '<button type="button" class="btn ghost add-person" id="addPerson">+ Agregar persona que no aparece en la lista</button>' : ''}
   ${!sinLista(g.area_id) && (total || (tarde && emps.length)) ? `<div class="stickybar">
@@ -956,7 +1498,7 @@ function renderLista(st, groups) {
   $$('[data-godia]').forEach((b) => b.onclick = () => { LS.fecha = b.dataset.godia; LS.turno = null; reload(); });
   $$('[data-turno]').forEach((b) => b.onclick = () => { if (LS.turno === b.dataset.turno) return; LS.turno = b.dataset.turno; renderLista(st, groups); });
   if ($('#allok')) $('#allok').onclick = async (ev) => {
-    const pend = emps.filter((e) => !rec[e.id]); if (!pend.length) return;
+    const pend = emps.filter((e) => !rec[e.id] && !esYo(e)); if (!pend.length) return;
     let rows;
     if (tarde) {   // Copia la entrada: presente → Presente, falta → Ausente; incidencias del día se conservan
       rows = pend.filter((e) => recM[e.id]).map((e) => { const m = recM[e.id];
@@ -1000,7 +1542,7 @@ function retiroResolver(x, e, done) {
   const f = [{ k: 'nota', label: 'Nota', type: 'textarea', full: true, hint: 'Obligatoria si se rechaza.' }];
   const acts = [{ label: 'Cerrar' }];
   if (is('developer', 'rh_general', 'rh_area')) acts.push({ label: 'Rechazar (regresa a la lista)', cls: 'danger', run: async ({ el }) => { const v = readFields(el, f); await rpc('retiro_resolver', { p_id: x.id, p_aplicar: false, p_nota: v.nota }); toast('Rechazado'); done && done(); } });
-  if (is('developer')) acts.push({ label: 'Aplicar baja', cls: 'primary', run: async ({ el }) => { const v = readFields(el, f); await rpc('retiro_resolver', { p_id: x.id, p_aplicar: true, p_nota: v.nota }); toast('Baja aplicada con fecha ' + fmtDate(x.ultimo_dia)); done && done(); } });
+  if (is('developer')) acts.push({ label: 'Aplicar baja', cls: 'primary', run: async ({ el }) => { const v = readFields(el, f); await rpc('retiro_resolver', { p_id: x.id, p_aplicar: true, p_nota: v.nota }); toast('Baja aplicada con fecha ' + fmtDate(x.ultimo_dia)); done && done(); if (e) cuentaTrasBaja(e); } });
   modal({ title: 'Retiro solicitado · ' + (e ? fullName(e) : ''), body: `<div class="kv"><span>Último día</span><span>${fmtDate(x.ultimo_dia)}</span><span>Motivo</span><span>${esc(x.motivo)}</span>${x.comentario ? `<span>Comentario</span><span>${esc(x.comentario)}</span>` : ''}<span>Solicitó</span><span>${esc(profName(x.solicitado_by))} · ${fmtDateTime(x.created_at)}</span></div>
     <div class="notice n-info" style="margin-top:10px">Al aplicar la baja queda con fecha ${fmtDate(x.ultimo_dia)} y motivo "${esc(x.motivo)}". Después puedes generar su finiquito en Documentos.</div>${fieldsHtml(f)}`, actions: acts });
 }
@@ -1008,7 +1550,7 @@ function retiroResolver(x, e, done) {
 const canAddToList = (g) => g.tipo !== 'lideres' && !g.es_bolsa && (is('developer') || (is('tl') && g.tl_id === S.me.id));
 // "Sin equipo": el líder saca a alguien que no es de su equipo; queda en espera hasta que otro líder lo reclame
 const canSoltar = () => { const g = S.groups.find((x) => x.id === LS.group);
-  return !!g && g.tipo !== 'lideres' && !g.es_bolsa && (is('developer') || (is('tl') && g.tl_id === S.me.id) || (is('rh_general', 'rh_area', 'supervisor') && S.myAreas.includes(g.area_id))); };
+  return !!g && g.tipo !== 'lideres' && !g.es_bolsa && (is('developer') || (is('tl') && g.tl_id === S.me.id) || (is('supervisor') && S.myAreas.includes(g.area_id)) || (is('rh_general', 'rh_area') && !rhNoMueve() && can('grupos.editar') && S.myAreas.includes(g.area_id))); };
 function soltarForm(e, done) {
   const f = [{ k: 'motivo', label: '¿Por qué sale de tu equipo?', type: 'textarea', req: true, full: true, hint: 'Ej. es del equipo de otro líder / se registró en el equipo equivocado' }];
   modal({ title: 'Pasar a Sin equipo · ' + fullName(e), body: `<div class="notice n-info">No es una baja: sale de tu lista y queda en <b>Sin equipo</b> de ${esc(areaName(e.area_id))} hasta que su líder lo reclame. Mientras tanto Supervisión le pasa lista.</div>${fieldsHtml(f)}`,
@@ -1016,20 +1558,37 @@ function soltarForm(e, done) {
       const v = readFields(el, f); await rpc('equipo_soltar', { p_emp: e.id, p_motivo: v.motivo }); toast('Listo: quedó en Sin equipo'); done && done();
     } }] });
 }
-function cambioEquipoForm(e, done) {
+function cambioEquipoForm(e, done, titulo = 'Solicitar cambio de equipo') {
   const opts = S.groups.filter((g) => g.active && g.area_id === e.area_id && g.tipo !== 'lideres' && !g.es_bolsa && g.id !== e.group_id);
   if (!opts.length) return toast('No hay otro equipo en su área', true);
   const f = [{ k: 'grupo', label: 'Pasar al equipo', type: 'select', req: true, options: opts.map((g) => [g.id, groupLabel(g) + (g.tl_id ? ' — ' + profName(g.tl_id) : '')]) },
     { k: 'motivo', label: 'Motivo', type: 'textarea', req: true, full: true }];
-  modal({ title: 'Solicitar cambio de equipo · ' + fullName(e), body: `<div class="notice n-info">Ahora está en <b>${esc(groupName(e.group_id))}</b>. El cambio se aplica cuando RH lo acepte. El día efectivo del cambio aparecerá como <b>CE</b> en el reporte de asistencia; conserva el historial de equipos anteriores.</div>${fieldsHtml(f)}`,
+  modal({ title: titulo + ' · ' + fullName(e), body: `<div class="notice n-info">Ahora está en <b>${esc(groupName(e.group_id))}</b>. El cambio se aplica cuando RH lo acepte. El día efectivo del cambio aparecerá como <b>CE</b> en el reporte de asistencia; conserva el historial de equipos anteriores.</div>${fieldsHtml(f)}`,
     actions: [{ label: 'Cancelar' }, { label: 'Enviar a RH', cls: 'primary', run: async ({ el }) => { const v = readFields(el, f); await rpc('cambio_equipo_solicitar', { p_emp: e.id, p_group: v.grupo, p_motivo: v.motivo }); toast('Solicitud enviada a RH'); done && done(); } }] });
+}
+// Líder: reclama a una o varias personas de «Sin equipo» de su área. La base vuelve a validar cada una.
+const reclamarHtml = (rows, g) => `<div class="eyebrow" style="margin:16px 0 8px;color:var(--warn)">Sin equipo (${rows.length})</div><div class="card pad" id="rc">
+  <div class="small muted" style="margin-bottom:8px">Personas de ${esc(areaName(g.area_id))} que esperan a su líder. Elige a quienes son de tu equipo.</div>
+  <div class="list">${rows.map((x) => `<label class="item" style="gap:10px;box-shadow:none"><input type="checkbox" data-rc="${x.employee_id}" data-n="${esc(x.nombre)}" style="width:20px;height:20px"><span class="grow" style="min-width:0"><span class="nm">${esc(x.nombre)}</span><br><span class="small muted">${esc(x.puesto || 'Sin puesto')}${x.de_equipo ? ' · estaba en ' + esc(x.de_equipo) : ''}${x.motivo ? ' · “' + esc(x.motivo) + '”' : ''}</span></span></label>`).join('')}</div>
+  <div class="row" style="margin-top:10px"><button type="button" class="btn primary" id="rc_ok" disabled>Pasar a ${esc(groupLabel(g))}</button></div></div>`;
+function reclamarWire(g) {
+  const box = $('#rc'); if (!box) return;
+  const ok = $('#rc_ok', box), sel = () => $$('[data-rc]:checked', box), t = ok.textContent;
+  $$('[data-rc]', box).forEach((c) => c.onchange = () => { const n = sel().length; ok.disabled = !n; ok.textContent = n > 1 ? `${t} (${n})` : t; });
+  ok.onclick = async () => {
+    const xs = sel(), mal = []; ok.disabled = true; $$('[data-rc]', box).forEach((c) => { c.disabled = true; });
+    for (const c of xs) { try { await rpc('equipo_reclamar', { p_emp: c.dataset.rc, p_group: g.id }); } catch (e) { mal.push(`${c.dataset.n}: ${e.message}`); } }
+    const n = xs.length - mal.length;
+    toast((n ? `${n} ${n === 1 ? 'persona pasó' : 'personas pasaron'} a tu equipo` : '') + (n && mal.length ? '. ' : '') + (mal.length ? 'No se pudo: ' + mal.join('; ') : ''), !!mal.length);
+    if (S.view === 'personal') viewPersonal();
+  };
 }
 function sinEquipoForm(rows, g, done) {
   const destinos = S.groups.filter((x) => x.active && x.tipo !== 'lideres' && !x.es_bolsa && (is('tl') ? x.tl_id === S.me.id : (is('developer') || S.myAreas.includes(x.area_id))));
   const m = modal({ title: 'Sin equipo · esperan a su líder', wide: true, body: `<div class="notice n-info">Personas que otro líder sacó de su equipo porque no eran de ahí. Si es de tu equipo, pásala a tu lista: no se da de alta otra vez.</div>
     <div class="list" style="margin-top:8px">${rows.map((x) => { const ds = destinos.filter((d) => d.area_id === x.area_id);
       return `<div class="item" style="gap:10px;flex-wrap:wrap"><span class="grow" style="min-width:0"><span class="nm">${esc(x.nombre)}</span><br><span class="small muted">${esc(areaName(x.area_id))}${x.de_equipo ? ' · estaba en ' + esc(x.de_equipo) : ''}${x.soltado_por ? ' · lo sacó ' + esc(x.soltado_por) : ''}${x.desde ? ' · ' + fmtDateTime(x.desde) : ''}</span>${x.motivo ? `<br><span class="small">“${esc(x.motivo)}”</span>` : ''}</span>
-        ${ds.length ? `${ds.length > 1 ? `<select class="inp" data-sed="${x.employee_id}" style="max-width:200px">${ds.map((d) => `<option value="${d.id}"${g && d.id === g.id ? ' selected' : ''}>${esc(d.name)}</option>`).join('')}</select>` : ''}<button type="button" class="btn sm primary" data-sea="${x.employee_id}" data-g="${ds[0].id}">${is('tl') ? 'Es de mi equipo · pasarla' : is('supervisor') ? 'Solicitar a RH' : 'Asignar'}</button>` : ''}</div>`; }).join('')}</div>`,
+        ${ds.length && !(is('rh_general', 'rh_area') && (rhNoMueve() || !can('grupos.editar'))) ? `${ds.length > 1 ? `<select class="inp" data-sed="${x.employee_id}" style="max-width:200px">${ds.map((d) => `<option value="${d.id}"${g && d.id === g.id ? ' selected' : ''}>${esc(d.name)}</option>`).join('')}</select>` : ''}<button type="button" class="btn sm primary" data-sea="${x.employee_id}" data-g="${ds[0].id}">${is('tl') ? 'Es de mi equipo · pasarla' : is('supervisor') ? 'Solicitar a RH' : 'Asignar'}</button>` : ''}</div>`; }).join('')}</div>`,
     actions: [{ label: 'Cerrar' }] });
   $$('[data-sea]', m.el).forEach((b) => b.onclick = async () => {
     const sel = $(`[data-sed="${b.dataset.sea}"]`, m.el); b.disabled = true;
@@ -1073,31 +1632,59 @@ function addPersonForm(g, onDone) {
 // ── Alta directa por el líder: queda Activo de inmediato en su propio equipo ──
 const miEquipoTL = () => S.groups.find((x) => x.tl_id === S.me.id && x.active && !x.es_bolsa && x.tipo === 'agentes');
 const puestoDefArea = (areaId) => areaName(areaId) === 'Cobranza' ? 'Ejecutivo de cobranza' : areaName(areaId) === 'Marketing' ? 'Asesor de marketing' : '';
+// Regla única para la alta individual y la masiva. El código de empleado NO se captura ni se calcula aquí: lo asigna el servidor.
+// Sin CFG.altas2 (base sin actualizar) la función del servidor registra siempre con la fecha de hoy y no genera código: aquí no se ofrece otra cosa.
+const altaAviso = () => (CFG.altas2 ? 'El <b>código de empleado se genera solo</b> al registrar.' : 'El alta se registra con <b>fecha de hoy</b>. RH asigna el código de empleado.');
+const ALTA_OBL = [['nombre', 'Nombre(s)'], ['paterno', 'Apellido paterno'], ['materno', 'Apellido materno'], ['fecha', 'Fecha de ingreso']];
+const altaTxt = (x) => String(x || '').trim().replace(/\s+/g, ' ');
+const altaClave = (r) => norm([r.nombre, r.paterno, r.materno].map(altaTxt).join(' '));
+function altaErrores(r) {
+  const falta = ALTA_OBL.filter(([k]) => !altaTxt(r[k])), out = [], ks = falta.map(([k]) => k);
+  if (falta.length) out.push('Falta: ' + falta.map(([, l]) => l).join(', '));
+  if (r.fecha && r.fecha > todayMX()) { out.push('La fecha de ingreso no puede ser futura'); ks.push('fecha'); }
+  if (!CFG.altas2 && r.fecha && r.fecha < todayMX()) { out.push('Por ahora el alta solo se registra con la fecha de hoy. Si empezó otro día, pide el alta a RH'); ks.push('fecha'); }
+  if (r.fecha && r.fecha < '1950-01-01') { out.push('Revisa el año de la fecha de ingreso'); ks.push('fecha'); }
+  if (!(Number(r.sal) > 0)) { out.push('El sueldo mensual debe ser mayor a 0'); ks.push('sal'); }
+  return { msg: out.join(' · '), ks };
+}
+const altaListaHtml = (xs) => `<div style="overflow-x:auto"><table class="tbl"><thead><tr><th>Asesor</th><th>Código</th><th>Ingreso</th></tr></thead><tbody>${xs.map((x) => `<tr><td><b>${esc(x.nombre)}</b></td><td class="mono" data-cod>${esc(x.codigo || 'Sin código')}</td><td>${fmtDate(x.fecha)}</td></tr>`).join('')}</tbody></table></div>`;
+const altaListaModal = (xs, g) => modal({ title: xs.length === 1 ? 'Alta registrada' : `${xs.length} altas registradas`, wide: xs.length > 1,
+  body: `<div class="notice n-info"><b>Activo${xs.length === 1 ? '' : 's'}</b> en ${esc(groupLabel(g))}. Ya aparece${xs.length === 1 ? '' : 'n'} en Personal y en el Pase de lista Gantt. RH completa el expediente después.</div>${altaListaHtml(xs)}`,
+  actions: [{ label: 'Listo', cls: 'primary' }] });
 function altaLiderIndividualForm(onDone) {
   const g = miEquipoTL();
   if (!g) return toast('No tienes un equipo asignado', true);
   const f = [
     { k: 'nombre', label: 'Nombre(s)', req: true },
     { k: 'apellido_paterno', label: 'Apellido paterno', req: true },
-    { k: 'apellido_materno', label: 'Apellido materno' },
+    { k: 'apellido_materno', label: 'Apellido materno', req: true },
+    { k: 'fecha_ingreso', label: 'Fecha de ingreso', type: 'date', req: true, val: CFG.altas2 ? '' : todayMX(), max: todayMX() },
     { k: 'puesto', label: 'Puesto', val: puestoDefArea(g.area_id) },
-    { k: 'num_empleado', label: 'Número de empleado' },
     { k: 'salario_mensual', label: 'Sueldo mensual (MXN)', type: 'number', val: '8500', req: true, hint: 'Predeterminado $8,500. Cámbialo si corresponde otro.' }
   ];
   modal({
     title: `Alta individual · ${groupLabel(g)}`,
-    body: `<div class="notice n-info">Queda <b>Activo</b> de inmediato y asignado a tu equipo. RH completa su expediente después.</div>${fieldsHtml(f)}
+    body: `<div class="notice n-info">Queda <b>Activo</b> de inmediato y asignado a tu equipo. ${altaAviso()} RH completa su expediente después.</div>${fieldsHtml(f)}<div id="al_dup"></div>
       <label class="row" style="gap:8px;align-items:flex-start;background:var(--warn-t);border:1px solid #E7CE8F;border-radius:10px;padding:10px 12px;margin-top:2px;cursor:pointer" id="conf_wrap">
         <input type="checkbox" id="conf_sal" style="margin-top:2px;width:18px;height:18px;flex-shrink:0">
         <span class="small" style="color:#5C3D00">Confirmo que el sueldo mensual indicado es correcto y corresponde al trabajador que estoy registrando.</span></label>`,
-    actions: [{ label: 'Cancelar' }, { label: 'Registrar como Activo', cls: 'primary', run: async ({ el }) => {
+    actions: [{ label: 'Cancelar' }, { label: 'Registrar como Activo', cls: 'primary', run: async ({ el, close }) => {
+      const box = $('#al_dup', el); box.innerHTML = '';
       const v = readFields(el, f);
+      const r = { nombre: altaTxt(v.nombre), paterno: altaTxt(v.apellido_paterno), materno: altaTxt(v.apellido_materno), fecha: v.fecha_ingreso, sal: v.salario_mensual };
+      const mal = altaErrores(r); if (mal.msg) throw new Error(mal.msg);
       if (!$('#conf_sal', el).checked) throw new Error('Marca la confirmación del sueldo antes de registrar.');
-      const sal = Number(v.salario_mensual);
-      if (!(sal > 0)) throw new Error('El sueldo mensual debe ser mayor a 0.');
-      await rpc('alta_lider_individual', { p_nombre: v.nombre, p_paterno: v.apellido_paterno, p_materno: v.apellido_materno || '', p_puesto: v.puesto || '', p_num: v.num_empleado || '', p_salario_mensual: sal });
-      toast(`${v.nombre} ${v.apellido_paterno} registrado como Activo en ${groupLabel(g)}`);
+      const hits = (await rpc('ya_registrado', { p_area: g.area_id, p_nombre: r.nombre, p_paterno: r.paterno, p_materno: r.materno })) || [];
+      if (hits.length) {
+        box.innerHTML = `<div class="notice n-warn" style="margin:10px 0"><b>Esta persona ya está registrada. No se creó otra alta.</b>${hits.map((h) => `<div class="row" style="gap:8px;margin-top:6px;align-items:center;flex-wrap:wrap"><span class="grow">${esc(h.nombre)} · ${h.sin_equipo ? '<b>Sin equipo</b>' : 'en ' + esc(h.grupo || 'sin grupo') + (h.lider ? ' de ' + esc(h.lider) : '')}</span>${h.sin_equipo ? `<button type="button" class="btn sm primary" data-claim="${esc(h.employee_id)}">Pasar a mi equipo</button>` : ''}</div>`).join('')}
+          <div class="small" style="margin-top:6px">Si es otra persona con el mismo nombre, pide a RH que lo revise.</div></div>`;
+        $$('[data-claim]', box).forEach((b) => b.onclick = async () => { b.disabled = true; try { await rpc('equipo_reclamar', { p_emp: b.dataset.claim, p_group: g.id }); toast('Listo: ya está en tu equipo'); close(); onDone && onDone(); } catch (e) { toast(e.message, true); b.disabled = false; } });
+        box.scrollIntoView({ block: 'nearest' });
+        return false;
+      }
+      const res = [].concat(await rpc('alta_lider_individual', { p_nombre: r.nombre, p_paterno: r.paterno, p_materno: r.materno, p_puesto: v.puesto || '', p_salario_mensual: Number(r.sal), ...(CFG.altas2 ? { p_fecha_ingreso: r.fecha } : { p_num: '' }) }))[0] || {};
       onDone && onDone();
+      setTimeout(() => altaListaModal([{ nombre: `${r.nombre} ${r.paterno} ${r.materno}`, codigo: res.num_empleado, fecha: r.fecha }], g), 0);
     } }]
   });
 }
@@ -1105,84 +1692,84 @@ function altaLiderMasivaForm(onDone) {
   const g = miEquipoTL();
   if (!g) return toast('No tienes un equipo asignado', true);
   const puestoDef = puestoDefArea(g.area_id);
-  const newRow = () => ({ nombre: '', paterno: '', materno: '', num: '', sal: '8500' });
+  const newRow = () => ({ nombre: '', paterno: '', materno: '', fecha: CFG.altas2 ? '' : todayMX(), sal: '8500', err: '', ks: [] });
   let rows = [newRow(), newRow(), newRow()];
+  const hechas = [];
   const bodyEl = document.createElement('div');
-  bodyEl.innerHTML = `<div class="notice n-info">Todos quedan <b>Activos</b> y asignados a <b>${esc(groupLabel(g))}</b>. Solo se registran las filas completas (nombre, apellido paterno y sueldo); las demás quedan para corregir.</div>
-    <div style="overflow-x:auto;margin-top:10px"><table class="tbl"><thead><tr><th>Nombre(s)</th><th>Ap. paterno</th><th>Ap. materno</th><th>Número</th><th>Sueldo</th><th></th></tr></thead><tbody id="mlb"></tbody></table></div>
+  bodyEl.innerHTML = `<div class="notice n-info">Todos quedan <b>Activos</b> y asignados a <b>${esc(groupLabel(g))}</b>. ${altaAviso()} Nombre(s), ambos apellidos y fecha de ingreso son obligatorios. Las filas completas se registran; las demás quedan señaladas para corregir.</div>
+    <div id="mlOk"></div>
+    <div style="overflow-x:auto;margin-top:10px"><table class="tbl"><thead><tr><th>#</th><th>Nombre(s) *</th><th>Ap. paterno *</th><th>Ap. materno *</th><th>Fecha de ingreso *</th><th>Sueldo *</th><th></th></tr></thead><tbody id="mlb"></tbody></table></div>
     <div class="row" style="margin-top:10px"><button type="button" class="btn sm" id="mlAdd">+ Agregar fila</button><span class="small muted grow" id="mlHint" style="text-align:right"></span></div>`;
   const m = modal({ title: `Alta masiva · ${groupLabel(g)}`, wide: true, body: bodyEl, actions: [
     { label: 'Cancelar' },
     { label: 'Registrar', cls: 'primary', run: async ({ el }) => {
       sync();
-      const llena = (r) => r.nombre.trim() || r.paterno.trim() || r.num.trim();
-      const completa = (r) => r.nombre.trim() && r.paterno.trim() && Number(r.sal) > 0;
-      const intended = rows.filter(llena);
-      const valid = intended.filter(completa);
-      const incompletas = intended.filter((r) => !completa(r));
-      if (!valid.length) throw new Error('Completa al menos una fila: nombre, apellido paterno y sueldo (mayor a 0).');
-      const payload = valid.map((r) => ({ nombre: r.nombre.trim(), paterno: r.paterno.trim(), materno: r.materno.trim(), puesto: puestoDef, num: r.num.trim(), salario_mensual: Number(r.sal) }));
-      const res = await rpc('alta_lider_masiva', { p_rows: payload });
-      const okN = res.filter((x) => x.ok).length; const bad = res.filter((x) => !x.ok);
-      const okSet = new Set(res.filter((x) => x.ok).map((x) => valid[x.idx]));
+      const intended = rows.filter((r) => ALTA_OBL.some(([k]) => (CFG.altas2 || k !== 'fecha') && altaTxt(r[k])));
+      if (!intended.length) throw new Error('Captura al menos una fila.');
+      const vistos = new Set();
+      intended.forEach((r) => {
+        const e = altaErrores(r); r.err = e.msg; r.ks = e.ks; if (r.err) return;
+        const k = altaClave(r);
+        if (vistos.has(k)) { r.err = 'Repetida en este lote: esta persona ya está en otra fila'; r.ks = ['nombre', 'paterno', 'materno']; } else vistos.add(k);
+      });
+      const valid = intended.filter((r) => !r.err);
+      if (!valid.length) { render(); throw new Error('Ninguna fila se puede registrar todavía. Corrige las filas señaladas.'); }
+      const res = (await rpc('alta_lider_masiva', { p_rows: valid.map((r) => ({ nombre: altaTxt(r.nombre), paterno: altaTxt(r.paterno), materno: altaTxt(r.materno), fecha_ingreso: r.fecha, puesto: puestoDef, salario_mensual: Number(r.sal) })) })) || [];
+      const okSet = new Set();
+      res.forEach((x) => { const r = valid[x.idx]; if (!r) return;
+        if (x.ok) { okSet.add(r); hechas.push({ nombre: [r.nombre, r.paterno, r.materno].map(altaTxt).join(' '), codigo: x.num_empleado, fecha: r.fecha }); } else { r.err = x.error || 'No se pudo registrar'; r.ks = []; } });
+      valid.forEach((r) => { if (!okSet.has(r) && !r.err) r.err = 'El servidor no confirmó esta fila'; });
+      const pend = intended.filter((r) => !okSet.has(r)).length;
       rows = rows.filter((r) => !okSet.has(r)); if (!rows.length) rows.push(newRow());
-      const pend = incompletas.length + bad.length;
-      toast(`${okN} registrado${okN === 1 ? '' : 's'}${pend ? ` · ${pend} por corregir` : ''}`, pend > 0);
-      onDone && onDone();
-      if (pend) {
-        render();
-        const msgs = bad.map((b) => `${b.nombre || 'fila'}: ${b.error}`);
-        if (incompletas.length) msgs.push(`${incompletas.length} fila(s) incompletas: falta nombre, apellido paterno o sueldo`);
-        showErr(el, new Error('Pendientes por corregir — ' + msgs.join(' · ')));
-        return false;
-      }
+      if (okSet.size) onDone && onDone();
+      if (!pend) { setTimeout(() => altaListaModal(hechas, g), 0); return; }
+      toast(`${okSet.size} registrado${okSet.size === 1 ? '' : 's'} · ${pend} por corregir`, true);
+      render(); $('footer .btn', el).textContent = 'Cerrar';
+      showErr(el, new Error(`${pend} fila${pend === 1 ? '' : 's'} por corregir. El motivo está debajo de cada una.`));
+      return false;
     } }
   ] });
   const tb = $('#mlb', m.el);
-  function sync() {
-    $$('#mlb tr', m.el).forEach((tr, i) => {
-      if (!rows[i]) return;
-      rows[i].nombre = $('[data-k="nombre"]', tr).value; rows[i].paterno = $('[data-k="paterno"]', tr).value;
-      rows[i].materno = $('[data-k="materno"]', tr).value; rows[i].num = $('[data-k="num"]', tr).value;
-      rows[i].sal = $('[data-k="sal"]', tr).value;
-    });
-  }
+  function sync() { $$('#mlb tr[data-i]', m.el).forEach((tr) => { const r = rows[Number(tr.dataset.i)]; if (r) $$('[data-k]', tr).forEach((x) => { r[x.dataset.k] = x.value; }); }); }
   function render() {
-    tb.innerHTML = rows.map((r, i) => `<tr>
-      <td><input class="inp" data-k="nombre" data-i="${i}" value="${esc(r.nombre)}" style="min-width:120px"></td>
-      <td><input class="inp" data-k="paterno" data-i="${i}" value="${esc(r.paterno)}" style="min-width:110px"></td>
-      <td><input class="inp" data-k="materno" data-i="${i}" value="${esc(r.materno)}" style="min-width:110px"></td>
-      <td><input class="inp" data-k="num" data-i="${i}" value="${esc(r.num)}" style="min-width:90px;font-family:var(--mono)"></td>
-      <td><input class="inp" data-k="sal" data-i="${i}" type="number" step="0.01" inputmode="decimal" value="${esc(r.sal)}" style="width:100px"></td>
-      <td><button type="button" class="btn sm danger" data-del="${i}" title="Quitar fila" aria-label="Quitar fila">×</button></td></tr>`).join('');
+    const inp = (r, k, w, extra = '') => `<td><input class="inp" data-k="${k}" value="${esc(r[k])}" aria-label="${esc((ALTA_OBL.find(([x]) => x === k) || ['', 'Sueldo mensual'])[1])}"${r.ks.includes(k) ? ' aria-invalid="true"' : ''} style="${w}${r.ks.includes(k) ? ';border-color:var(--bad)' : ''}"${extra}></td>`;
+    tb.innerHTML = rows.map((r, i) => `<tr data-i="${i}"${r.err ? ' style="background:var(--bad-t)"' : ''}><td class="mono small muted">${i + 1}</td>
+      ${inp(r, 'nombre', 'width:140px;min-width:0')}${inp(r, 'paterno', 'width:125px;min-width:0')}${inp(r, 'materno', 'width:125px;min-width:0')}${inp(r, 'fecha', 'width:145px;min-width:0', ` type="date" max="${todayMX()}"`)}${inp(r, 'sal', 'width:90px;min-width:0', ' type="number" step="0.01" inputmode="decimal"')}
+      <td><button type="button" class="btn sm danger" data-del="${i}" title="Quitar fila" aria-label="Quitar fila">×</button></td></tr>${r.err ? `<tr class="ml-err" style="background:var(--bad-t)"><td></td><td colspan="6" class="small" style="color:var(--bad)"><b>Fila ${i + 1}:</b> ${esc(r.err)}</td></tr>` : ''}`).join('');
     $$('#mlb [data-del]', m.el).forEach((b) => b.onclick = () => { sync(); rows.splice(Number(b.dataset.del), 1); if (!rows.length) rows.push(newRow()); render(); });
     $('#mlHint', m.el).textContent = `${rows.length} fila${rows.length === 1 ? '' : 's'}`;
+    $('#mlOk', m.el).innerHTML = hechas.length ? `<div class="notice n-info" style="margin-top:10px"><b>Ya registrados como activos: ${hechas.length}</b></div>${altaListaHtml(hechas)}` : '';
   }
   $('#mlAdd', m.el).onclick = () => { sync(); rows.push(newRow()); render(); };
   render();
 }
 // ───────────────────────── Control de Bajas (solo RH) ─────────────────────────
-const CBM = { q: 'q1', area: '', estado: '', _rows: [], _fl: [] };
+const CBM = { q: 'q1', mes: null, area: '', estado: '', _rows: [], _fl: [] };
 const CB_EST = { solicitud: ['Solicitud pendiente', 'b-warn'], realizada: ['Baja realizada', 'b-ok'], rechazada: ['Rechazada', 'b-bad'] };
 const CB_DP = { elaborado: ['Elaborado', 'b-ok'], pendiente: ['Pendiente', 'b-warn'] };
 const CB_PG = { pagado: ['Pagado', 'b-ok'], pendiente: ['Pendiente', 'b-warn'] };
 const cbBadge = (m, k) => { const x = m[k] || ['—', 'b-mut']; return `<span class="badge ${x[1]}">${x[0]}</span>`; };
-const cbQuincena = (f) => { if (!f) return false; const d = +String(f).slice(8, 10); return CBM.q === 'all' ? true : (CBM.q === 'q1' ? d <= 15 : d >= 16); };
+const cbMes = (r) => String(r.f_solicitud || '').slice(0, 7);
+const cbMesTxt = (m) => { const t = new Intl.DateTimeFormat('es-MX', { month: 'long', year: 'numeric', timeZone: 'UTC' }).format(new Date(m + '-15T12:00:00Z')); return t[0].toUpperCase() + t.slice(1); };
+const cbQuincena = (f) => { if (!f) return CBM.q === 'all' && !CBM.mes; if (CBM.mes && String(f).slice(0, 7) !== CBM.mes) return false; const d = +String(f).slice(8, 10); return CBM.q === 'all' ? true : (CBM.q === 'q1' ? d <= 15 : d >= 16); };
 async function viewControlBajas() {
   const v = $('#view');
   v.innerHTML = `<div class="pagehead"><div><h1>Control de Bajas</h1><div class="muted small">Corte del módulo: 01/dic/2026</div></div></div><div class="card empty">Cargando…</div>`;
-  try { CBM._rows = (await rpc('control_bajas_lista', { p_desde: '2026-12-01' })) || []; cbDraw(); }
+  try { CBM._rows = (await rpc('control_bajas_lista', { p_desde: '2026-12-01' })) || []; if (S.view === 'control_bajas') cbDraw(); }
   catch (e) { v.innerHTML = `<div class="pagehead"><div><h1>Control de Bajas</h1></div></div><div class="notice n-bad">${esc(e.message)}</div>`; }
 }
 function cbDraw() {
-  const rows = CBM._rows;
+  const rows = CBM._rows, hoyM = todayMX().slice(0, 7);
+  if (CBM.mes === null) CBM.mes = hoyM;   // al entrar, el mes en curso; '' = todos los meses
+  const meses = [...new Set([hoyM, ...rows.map(cbMes).filter(Boolean)])].sort().reverse();
+  const otros = CBM.mes ? rows.filter((r) => cbMes(r) !== CBM.mes && (r.estado === 'solicitud' || (r.estado !== 'rechazada' && (r.doc_baja === 'pendiente' || r.finiquito === 'pendiente' || r.pago === 'pendiente')))).length : 0;
   const base = rows.filter((r) => cbQuincena(r.f_solicitud));
   const fl = base.filter((r) => (!CBM.area || r.area === CBM.area) && (!CBM.estado || r.estado === CBM.estado));
   CBM._fl = fl;
   const cnt = (f) => base.filter(f).length;
   const tile = (n, lbl, col) => `<div style="background:var(--card);border:1px solid var(--line);border-radius:11px;padding:12px"><b style="display:block;font-size:24px;font-family:var(--mono);color:${col || 'var(--ink)'}">${n}</b><span style="font-size:11px;color:var(--muted)">${lbl}</span></div>`;
   $('#view').innerHTML = `
-  <div class="pagehead"><div><h1>Control de Bajas</h1><div class="muted small">Corte del módulo: <b>01/dic/2026</b> · no incluye bajas anteriores</div></div></div>
+  <div class="pagehead"><div><h1>Control de Bajas</h1><div class="muted small">Corte del módulo: <b>01/dic/2026</b> · no incluye bajas anteriores</div></div>${is('nomina') ? '' : '<button type="button" class="btn primary" id="cbRep">Reporte de bajas</button>'}</div>
   <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:10px">
     ${tile(base.length, 'Solicitudes de baja')}
     ${tile(cnt((r) => r.estado === 'solicitud'), 'Pendientes de resolver', 'var(--warn)')}
@@ -1194,10 +1781,12 @@ function cbDraw() {
   <div class="card pad" style="display:flex;flex-direction:column;gap:10px;margin-top:14px">
     <div class="row">
       <div class="seg">${[['q1', '1.ª quincena'], ['q2', '2.ª quincena'], ['all', 'Todas']].map(([k, l]) => `<button data-cbq="${k}" class="${CBM.q === k ? 'on' : ''}">${l}</button>`).join('')}</div>
+      <select class="inp" id="cbMes" aria-label="Mes"><option value="">Todos los meses</option>${meses.map((m) => `<option value="${m}"${CBM.mes === m ? ' selected' : ''}>${esc(cbMesTxt(m))}</option>`).join('')}</select>
       <select class="inp" id="cbArea"><option value="">Todas las áreas</option>${[...new Set(rows.map((r) => r.area).filter(Boolean))].map((a) => `<option${CBM.area === a ? ' selected' : ''}>${esc(a)}</option>`).join('')}</select>
       <select class="inp" id="cbEstado"><option value="">Todos los estados</option>${Object.keys(CB_EST).map((k) => `<option value="${k}"${CBM.estado === k ? ' selected' : ''}>${CB_EST[k][0]}</option>`).join('')}</select>
       <span class="small muted grow" style="text-align:right">${fl.length} registro${fl.length === 1 ? '' : 's'}</span>
     </div>
+    ${otros ? `<div class="notice n-warn small" style="display:flex;gap:8px;align-items:center;flex-wrap:wrap"><span class="grow">${otros === 1 ? 'Hay 1 registro con pendientes' : `Hay ${otros} registros con pendientes`} en otros meses.</span><button type="button" class="btn sm" id="cbOtros">Ver todos los meses</button></div>` : ''}
     <div style="overflow-x:auto"><table class="tbl" style="min-width:860px"><thead><tr><th>Trabajador</th><th>Número</th><th>Área</th><th>Líder</th><th>Motivo</th><th>Solicitud</th><th>Baja efectiva</th><th>Doc. baja</th><th>Finiquito</th><th>Pago</th><th></th></tr></thead><tbody>
       ${fl.length ? fl.map((r, i) => `<tr><td><b>${esc(r.nombre)}</b></td><td class="mono">${esc(r.num || '—')}</td><td>${esc(r.area || '—')}</td><td>${esc(r.lider || '—')}</td><td>${esc(r.motivo || '—')}</td><td>${r.f_solicitud ? fmtDate(String(r.f_solicitud).slice(0, 10)) : '—'}</td><td>${r.fecha_baja ? fmtDate(r.fecha_baja) : (r.ultimo_dia ? fmtDate(r.ultimo_dia) : '—')}</td><td>${cbBadge(CB_DP, r.doc_baja)}</td><td>${cbBadge(CB_DP, r.finiquito)}</td><td>${cbBadge(CB_PG, r.pago)}</td><td><button class="btn sm" data-cbf="${i}">Ver</button></td></tr>`).join('') : `<tr><td colspan="11" style="text-align:center;color:var(--muted);padding:20px">Sin bajas en este periodo${CBM.q === 'q2' ? ' (la 2.ª quincena aún no inicia)' : ''}.</td></tr>`}
     </tbody></table></div>
@@ -1212,6 +1801,9 @@ function cbDraw() {
     <p class="small muted" style="margin:10px 0 0">Los pendientes de una quincena siguen apareciendo al consultar su periodo; no se cierran solos al cambiar de quincena.</p>
   </div>`;
   $$('[data-cbq]').forEach((b) => b.onclick = () => { CBM.q = b.dataset.cbq; cbDraw(); });
+  if ($('#cbRep')) $('#cbRep').onclick = () => reporteBajas();
+  $('#cbMes').onchange = (e) => { CBM.mes = e.target.value; cbDraw(); };
+  if ($('#cbOtros')) $('#cbOtros').onclick = () => { CBM.mes = ''; CBM.q = 'all'; cbDraw(); };
   $('#cbArea').onchange = (e) => { CBM.area = e.target.value; cbDraw(); };
   $('#cbEstado').onchange = (e) => { CBM.estado = e.target.value; cbDraw(); };
   $$('[data-cbf]').forEach((b) => b.onclick = () => cbFicha(CBM._fl[+b.dataset.cbf]));
@@ -1256,9 +1848,99 @@ function cbFicha(r) {
     };
   }
 }
+// ───── Reporte de bajas (Excel): una fila por procedimiento ─────
+// Fuente de verdad de una baja concluida: la ficha (status "baja" y fecha_baja). Casos, retiros de lista y documentos
+// solo aportan origen, estado, archivo y monto; se unen por persona para no contar dos veces la solicitud y su baja.
+const BJ_EST = { pendiente: ['Solicitud pendiente', 'b-warn'], devuelta: ['Devuelta para completar', 'b-warn'], autorizada: ['Autorizada, baja sin registrar', 'b-acc'], documento: ['Documento emitido, baja sin registrar', 'b-acc'],
+  concluida: ['Baja concluida', 'b-ok'], rechazada: ['Rechazada', 'b-mut'], revertida: ['Aplicada y después reactivada', 'b-mut'] };
+const BJ = { d: null, st: null };
+// Reconoce además los tipos que ya existen en solicitudes, casos de riesgo y finiquitos; el resto sigue la clasificación del reporte de Personal
+const bjTipo = (m) => { const n = norm(m || '').trim(); return !n ? '' : /despido injustificado/.test(n) ? 'Despido injustificado' : /intento de fraude/.test(n) ? RIESGO.intento_fraude : /fraude/.test(n) ? RIESGO.fraude : n === 'despido' ? 'Despido' : abTipoBaja(m); };
+const bjOrigen = (id) => { const p = S.profiles.find((x) => x.id === id); return !p ? 'Sin dato' : p.role === 'tl' ? 'Líder (TL)' : p.role === 'supervisor' ? 'Supervisión' : ['rh_general', 'rh_area'].includes(p.role) ? 'RH' : ROLES[p.role] || 'Sin dato'; };
+async function bjDatos() {
+  const fallas = [], f = (n, p) => p.catch(() => { fallas.push(n); return []; });
+  const [emps, priv, casos, ret, docs, fin] = await Promise.all([
+    db('employees').select('id,num_empleado,nombre,apellido_paterno,apellido_materno,area_id,group_id,status,fecha_ingreso,fecha_baja').order('id').getAll(),
+    f('motivos de baja', db('employee_private').select('employee_id,motivo_baja').order('employee_id').getAll()),
+    f('casos', db('cases').select('id,folio,employee_id,group_id,status,decision,created_by,created_at,hechos,solicitud_lider,riesgo_tipo').order('id').getAll()),
+    f('retiros de lista', db('retiros_lista').order('id').getAll()),
+    f('documentos', db('documents').select('id,folio,tipo,employee_id,case_id,fecha,estado,datos,created_at,created_by').in('tipo', [...DOC_BAJA, ...DOC_FIN, 'constancia_baja']).neq('estado', 'anulado').order('id').getAll()),
+    f('finiquitos', db('nomina_finiquitos').select('id,employee_id,total,cancelado').eq('cancelado', false).order('id').getAll())]);
+  const por = (xs) => { const m = {}; xs.forEach((x) => { (m[x.employee_id] = m[x.employee_id] || []).push(x); }); return m; };
+  const pv = Object.fromEntries(priv.map((p) => [p.employee_id, p.motivo_baja])), cs = por(casos), rs = por(ret), ds = por(docs), fs = por(fin), out = [];
+  for (const e of emps) {
+    if (!seesAllAreas() && !S.myAreas.includes(e.area_id)) continue;
+    const ing = e.fecha_ingreso || '', esBaja = e.status === 'baja';
+    const reqs = [
+      ...(cs[e.id] || []).filter((c) => c.solicitud_lider === 'baja' || c.riesgo_tipo === 'abandono' || c.decision === 'terminacion').map((c) => ({ folio: `Caso #${c.folio}`, caso: c.id, g: c.group_id, at: c.created_at, by: c.created_by,
+        motivo: (String(c.hechos || '').match(/^Motivo reportado: (.+)/) || [])[1] || (c.riesgo_tipo ? RIESGO[c.riesgo_tipo] : ''),
+        est: c.decision === 'terminacion' ? 'autorizada' : c.decision || c.status === 'cerrado' ? 'rechazada' : c.status === 'regresado' ? 'devuelta' : 'pendiente' })),
+      ...(rs[e.id] || []).map((r) => ({ folio: 'Retiro de lista', g: r.group_id, at: r.created_at, by: r.solicitado_by, motivo: r.motivo || '', ultimo: r.ultimo_dia, est: r.estado === 'rechazada' ? 'rechazada' : r.estado === 'aplicada' ? (esBaja ? 'autorizada' : 'revertida') : 'pendiente' }))
+    ].sort((x, y) => String(x.at).localeCompare(String(y.at)));
+    const sueltas = reqs.filter((r) => ['rechazada', 'revertida'].includes(r.est) || (esBaja && fechaMx(r.at) < ing));   // cerradas sin baja, o de una relación laboral anterior
+    const vivas = reqs.filter((r) => !sueltas.includes(r)), D = (ds[e.id] || []).filter((d) => fechaMx(d.created_at) >= ing).sort((x, y) => String(y.created_at).localeCompare(String(x.created_at)));
+    const db0 = D.filter((d) => DOC_BAJA.includes(d.tipo) || d.tipo === 'constancia_baja'), fila = (o) => out.push({ e, area: e.area_id, archivo: '', monto: null, mOrigen: '', ultimo: null, ...o });
+    sueltas.forEach((r) => fila({ est: r.est === 'autorizada' ? 'revertida' : r.est, tipo: bjTipo(r.motivo) || 'Sin motivo registrado', motivo: r.motivo, fb: null, sol: fechaMx(r.at), ultimo: r.ultimo, folio: r.folio, origen: bjOrigen(r.by), por: r.by, g: r.g, per: fechaMx(r.at) }));
+    if (!esBaja && !vivas.length && !(db0.length && e.status === 'activo')) continue;
+    const v = vivas[0], orden = ['autorizada', 'pendiente', 'devuelta'], doc = db0.find((d) => DOC_BAJA.includes(d.tipo)), rec = D.find((d) => DOC_FIN.includes(d.tipo) && num((d.datos || {}).monto) > 0), nf = (fs[e.id] || []).filter((x) => num(x.total) > 0).pop(), cv = doc && num((doc.datos || {}).monto) > 0 ? doc : null;
+    const tDoc = doc ? { renuncia: SALIDAS[0], rescision: SALIDAS[1], convenio: SALIDAS[2] }[doc.tipo] : '', ficha = esBaja ? pv[e.id] : '';
+    const cand = [bjTipo(ficha), tDoc, rec && rec.datos.causa !== 'Otro' ? bjTipo(rec.datos.causa) : '', ...vivas.map((r) => bjTipo(r.motivo))].filter(Boolean), tipo = cand.find((t) => !['Otro', 'Sin motivo registrado'].includes(t)) || cand[0] || 'Sin motivo registrado';
+    const m = rec ? [num(rec.datos.monto), docFolio(rec)] : nf ? [num(nf.total), 'Finiquito de pre-nómina'] : cv ? [num(cv.datos.monto), docFolio(cv)] : [null, ''];
+    const sol = v ? fechaMx(v.at) : null, por0 = v ? v.by : doc && !esBaja ? doc.created_by : null, fb = esBaja ? e.fecha_baja || null : null;
+    fila({ est: esBaja ? 'concluida' : v ? orden.find((k) => vivas.some((r) => r.est === k)) : 'documento', tipo, motivo: ficha || (v && v.motivo) || '', archivo: db0.map(docFolio).join(', '), monto: m[0], mOrigen: m[1], fb, sol, ultimo: (vivas.find((r) => r.ultimo) || {}).ultimo || null,
+      folio: vivas.map((r) => r.folio).join(' + '), origen: v ? bjOrigen(v.by) : doc && !esBaja ? bjOrigen(doc.created_by) : 'Registro directo en Personal', por: por0, g: (v && v.g) || e.group_id, per: fb || sol || (doc ? fechaMx(doc.created_at) : null) });
+  }
+  return { filas: out.sort((x, y) => String(x.per).localeCompare(String(y.per)) || sortName(x.e, y.e)), fallas };
+}
+const BJ_MES = (y, m) => `${MESES[m - 1]} ${y}`;
+function bjRango({ y, m, q }) { const p = `${y}-${String(m).padStart(2, '0')}-`, u = new Date(Date.UTC(y, m, 0)).getUTCDate(); return [p + (q === 'q2' ? '16' : '01'), p + (q === 'q1' ? '15' : u)]; }
+const bjFiltra = (d, s) => { const [a, z] = bjRango(s); return d.filas.filter((r) => r.per && r.per >= a && r.per <= z && (!s.area || r.area === s.area) && (!s.tipo || r.tipo === s.tipo) && (!s.est || r.est === s.est)); };
+async function reporteBajas() {
+  const t = todayMX(), s = BJ.st = BJ.st || { y: +t.slice(0, 4), m: +t.slice(5, 7), q: +t.slice(8, 10) <= 15 ? 'q1' : 'q2', area: '', tipo: '', est: '' }; BJ.d = null;
+  const m = modal({ title: 'Reporte de bajas', wide: true, body: '<div class="empty">Reuniendo solicitudes y bajas…</div>', actions: [{ label: 'Cerrar' }, { label: 'Descargar Excel', cls: 'primary', run: () => { bjExcel(s); return false; } }] });
+  const bt = $('footer .primary', m.el); bt.disabled = true;
+  try { BJ.d = await bjDatos(); } catch (e) { m.mb.innerHTML = `<div class="notice n-bad">${esc(e.message)}</div>`; return; }
+  const sel = (k, ops, l) => `<label class="field">${l}<select data-bj="${k}">${ops.map(([v, n]) => `<option value="${esc(v)}"${String(s[k]) === String(v) ? ' selected' : ''}>${esc(n)}</option>`).join('')}</select></label>`;
+  const ys = [...new Set([+t.slice(0, 4), s.y, ...BJ.d.filas.filter((r) => r.per).map((r) => +r.per.slice(0, 4))])].sort((a, b) => b - a);
+  const pinta = () => {
+    const xs = bjFiltra(BJ.d, s), [a, z] = bjRango(s), antes = BJ.d.filas.filter((r) => ['pendiente', 'devuelta', 'autorizada', 'documento'].includes(r.est) && r.per < a && (!s.area || r.area === s.area)).length, sinF = BJ.d.filas.filter((r) => !r.per).length, n = (k) => xs.filter((r) => k.includes(r.est)).length;
+    m.mb.innerHTML = `<div class="seg" role="group" aria-label="Periodo">${[['q1', '1.ª quincena (1 al 15)'], ['q2', '2.ª quincena (16 a fin de mes)'], ['mes', 'Mes completo']].map(([k, l]) => `<button type="button" data-bq="${k}" class="${s.q === k ? 'on' : ''}" aria-pressed="${s.q === k}">${l}</button>`).join('')}</div>
+      <div class="bj-f">${sel('m', MESES.map((x, i) => [i + 1, x]), 'Mes')}${sel('y', ys.map((y) => [y, y]), 'Año')}${sel('area', [['', 'Todas'], ...visibleAreas().map((x) => [x.id, x.name])], 'Área')}${sel('tipo', [['', 'Todos'], ...[...new Set(BJ.d.filas.map((r) => r.tipo))].sort((x, y) => x.localeCompare(y, 'es')).map((x) => [x, x])], 'Tipo de baja')}${sel('est', [['', 'Todos'], ...Object.entries(BJ_EST).map(([k, v]) => [k, v[0]])], 'Estado')}</div>
+      <div class="small muted">Del ${fmtDate(a)} al ${fmtDate(z)}: <b>${xs.length}</b> procedimiento${xs.length === 1 ? '' : 's'}. ${n(['concluida'])} concluidas, ${n(['pendiente', 'devuelta'])} por resolver, ${n(['autorizada', 'documento'])} sin registrar en Personal, ${n(['rechazada', 'revertida'])} sin efecto.${antes ? ` Hay ${antes} abierta${antes === 1 ? '' : 's'} de periodos anteriores.` : ''}${sinF ? ` ${sinF} sin fecha no aparece${sinF === 1 ? '' : 'n'} en ningún periodo.` : ''}</div>
+      ${BJ.d.fallas.length ? `<div class="notice n-warn">No se pudo consultar: ${esc(BJ.d.fallas.join(', '))}. El reporte sale sin esa información.</div>` : ''}
+      ${xs.length ? `<div class="scrollx"><table class="tbl"><thead><tr><th>Colaborador</th><th>Tipo de baja</th><th>Archivo de baja</th><th>Cantidad</th><th>Fecha de baja</th><th>Estado</th></tr></thead><tbody>${xs.map((r) => `<tr><td><b>${esc(fullName(r.e))}</b><br><span class="small muted">${esc(areaName(r.area))} · ${esc(r.origen)}</span></td><td>${esc(r.tipo)}</td><td>${r.archivo ? 'Sí<br><span class="small muted">' + esc(r.archivo) + '</span>' : 'No'}</td><td class="mono" style="text-align:right">${r.monto == null ? '<span class="muted">Sin registrar</span>' : money(r.monto)}</td><td>${r.fb ? fmtDate(r.fb) : '<span class="muted">Sin fecha</span>'}</td><td><span class="badge ${BJ_EST[r.est][1]}">${BJ_EST[r.est][0]}</span></td></tr>`).join('')}</tbody></table></div>` : '<div class="card empty">No hay bajas ni solicitudes en este periodo con esos filtros.</div>'}
+      <div class="small muted">Una baja concluida se ubica por su fecha de baja; lo demás, por la fecha de solicitud. Una solicitud que terminó en baja aparece una sola vez.</div>`;
+    bt.disabled = !xs.length;
+    $$('[data-bq]', m.el).forEach((b) => b.onclick = () => { s.q = b.dataset.bq; pinta(); $(`[data-bq="${s.q}"]`, m.el).focus(); });
+    $$('[data-bj]', m.el).forEach((x) => x.onchange = () => { const k = x.dataset.bj; s[k] = ['m', 'y'].includes(k) ? +x.value : x.value; pinta(); $(`[data-bj="${k}"]`, m.el).focus(); });
+  };
+  pinta();
+}
+function bjExcel(s) {
+  const xs = bjFiltra(BJ.d, s); if (!xs.length) throw new Error('No hay movimientos con esos filtros.');
+  const [a, z] = bjRango(s), T = (v) => ({ v: v || '', s: XS.text }), W = (v) => ({ v: v || '', s: XS.wrap }), Dt = (v) => (v ? { v: xlDate(v), s: XS.date } : T('')), pq = { q1: '1.ª quincena', q2: '2.ª quincena', mes: 'Mes completo' }[s.q];
+  const filtros = [s.tipo && 'Tipo: ' + s.tipo, s.est && 'Estado: ' + BJ_EST[s.est][0]].filter(Boolean).join(' · '), sub = `Del ${fmtDate(a)} al ${fmtDate(z)}${filtros ? ' · ' + filtros : ''} · generado ${fmtDateTime(new Date().toISOString())} por ${S.me.full_name || ''}`;
+  const hs = ['Nombre del colaborador', 'Tipo de baja', 'Archivo de baja realizado', 'Cantidad (MXN)', 'Fecha de baja', 'Estado del procedimiento', 'Origen', 'Solicitó o registró', 'Fecha de solicitud', 'Último día reportado', 'Folio', 'Motivo registrado', 'No. empleado', 'Equipo', 'Origen de la cantidad'];
+  const pie = ldPie().replace('Asistencia', 'Bajas'), areas = [...new Set(xs.map((r) => r.area))].sort((x, y) => areaName(x).localeCompare(areaName(y), 'es')), L = colL(hs.length - 1), hr = 4;
+  const hojas = areas.map((id) => { const ys = xs.filter((r) => r.area === id), fin = hr + ys.length, con = ys.filter((r) => r.monto != null);
+    return { name: ldSafe(areaName(id)).slice(0, 28).toUpperCase() || 'BAJAS', cols: [36, 28, 24, 16, 13, 30, 24, 28, 13, 13, 24, 44, 13, 20, 22],
+      rows: [[{ v: `${ldEmpresa()} · REPORTE DE BAJAS · ${areaName(id).toUpperCase()}`, s: XS.titleW }], [{ v: `${pq} · ${BJ_MES(s.y, s.m)}`, s: XS.bold }], [{ v: sub, s: XS.sub }], hs.map((h) => ({ v: h, s: XS.head })),
+        ...ys.map((r) => { const g = S.groups.find((x) => x.id === r.g); return [W(fullName(r.e)), W(r.tipo), W(r.archivo ? 'Sí · ' + r.archivo : 'No'), r.monto == null ? T('') : { v: r.monto, s: XS.money }, Dt(r.fb), W(BJ_EST[r.est][0]), W(r.origen), W(r.por ? profName(r.por) : ''), Dt(r.sol), Dt(r.ultimo), W(r.folio), W(r.motivo), T(r.e.num_empleado), W(g && !g.es_bolsa ? groupLabel(g) : 'Sin equipo'), W(r.mOrigen)]; }),
+        [], [{ v: `Total de ${ys.length} procedimiento${ys.length === 1 ? '' : 's'}`, s: XS.bold }, '', '', con.length ? { f: `SUBTOTAL(109,D${hr + 1}:D${fin})`, v: r2(con.reduce((n, r) => n + r.monto, 0)), s: XS.total } : ''],
+        [{ v: 'Cantidad vacía: no hay monto registrado. Fecha de baja vacía: la baja no se ha registrado en Personal. El tipo se clasifica a partir del motivo registrado.', s: XS.sub }]],
+      merges: [`A1:${L}1`], heights: Object.assign([], { 0: 30, 3: 32 }), freeze: [1, hr], printRows: [hr, hr], autoFilter: `A${hr}:${L}${fin}`, footer: pie }; });
+  const cta = (tit, key) => { const c = {}; xs.forEach((r) => { const k = key(r); (c[k] = c[k] || {})[r.area] = ((c[k] || {})[r.area] || 0) + 1; }); const N = (v, st = XS.int) => ({ v, s: st }); return [[{ v: tit, s: XS.head }, ...areas.map((x) => ({ v: areaName(x), s: XS.head })), { v: 'Total', s: XS.head }], ...Object.entries(c).sort((x, y) => x[0].localeCompare(y[0], 'es')).map(([k, v]) => [T(k), ...areas.map((x) => N(v[x] || 0)), N(Object.values(v).reduce((p, q) => p + q, 0), XS.intB)]), []]; };
+  hojas.push({ name: 'RESUMEN', cols: [44, ...areas.map(() => 16), 12], rows: [[{ v: `RESUMEN DE BAJAS · ${pq} · ${BJ_MES(s.y, s.m)}`, s: XS.bold }], [{ v: sub, s: XS.sub }], [], ...cta('Estado del procedimiento', (r) => BJ_EST[r.est][0]), ...cta('Tipo de baja', (r) => r.tipo), ...cta('Origen', (r) => r.origen)], footer: pie, portrait: true });
+  const nombre = `Reporte_bajas_${s.y}-${String(s.m).padStart(2, '0')}_${{ q1: '1a_quincena', q2: '2a_quincena', mes: 'mes_completo' }[s.q]}${s.area ? '_' + ldSafe(areaName(s.area)) : ''}.xlsx`;
+  bajarArchivo(new File([xlsxBuild(hojas)], nombre, { type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' }));
+  toast('Excel listo: ' + nombre);
+}
 const HOJA_REQ = [['curp', 'CURP'], ['rfc', 'RFC'], ['nss', 'NSS'], ['fecha_nacimiento', 'fecha de nacimiento'], ['domicilio', 'domicilio'], ['telefono', 'teléfono']];
 const faltaHoja = (p) => HOJA_REQ.filter(([k]) => !String((p && p[k]) ?? '').trim()).map(([, l]) => l).join(', ');
-const pendBadge = (e) => (is('tl') || e.status !== 'alta_pendiente') ? '' : `<span class="badge b-warn">${e.origen === 'lider' ? 'Agregado por líder · falta alta' : 'Alta pendiente'}</span>${e.datos_pendientes ? ' <span class="badge b-bad">Datos pendientes</span>' : ''}`;
+// Líderes y supervisores no registran su propia asistencia (la base también lo impide). Se reconoce por su usuario vinculado.
+const esYo = (e) => is('tl', 'supervisor') && !!e.user_id && e.user_id === S.me.id;
+const YO_TXT = 'Tu propia asistencia la registra tu superior o RH.';
+const pendBadge = (e) => esYo(e) ? `<span class="badge b-mut" title="${YO_TXT}">Eres tú · te registra tu superior o RH</span>` : (is('tl') || e.status !== 'alta_pendiente') ? '' : `<span class="badge b-warn">${e.origen === 'lider' ? 'Agregado por líder · falta alta' : 'Alta pendiente'}</span>${e.datos_pendientes ? ' <span class="badge b-bad">Datos pendientes</span>' : ''}`;
 function personCard(e, r, faltas, locked, morning, vac, retiro, pm) {
   const lockedOrig = locked;
   if (vac) locked = true;   // vacaciones aprobadas por RH: el día queda fijo
@@ -1442,7 +2124,7 @@ function personCardCob(e, st) {
   const tarde = LS.turno === 'tarde';
   const rM = st.recM[e.id], rT = st.recT[e.id], r = tarde ? rT : rM;
   const vac = st.vac && st.vac.has(e.id), retiro = (st.rets || []).find((x) => x.employee_id === e.id);
-  const locked = st.locked || vac;
+  const locked = st.locked || vac || esYo(e);
   const open = LS.open === e.id;
   const regs = (st.jor || {})[e.id] || [];
   const pend = regs.filter((x) => ['pendiente_regreso', 'abierta'].includes(x.estado));
@@ -1559,7 +2241,7 @@ function wirePersonCob(card, st, groups) {
 }
 // Código C4/Ab4/C8/Ab8 con motivo y justificante
 function codigoForm(e, k, st, done) {
-  const tarde = LS.turno === 'tarde';
+  const fecha = st.fecha || LS.fecha, turno = st.turno || LS.turno, tarde = turno === 'tarde';
   const cur = (tarde && ['C8', 'Ab8'].includes(k) ? st.recM : st.rec)[e.id] || {};
   const prev = cur.codigo === k ? cur : {};
   const medio = ['C4', 'Ab4'].includes(k), conJ = k.startsWith('C');
@@ -1568,11 +2250,11 @@ function codigoForm(e, k, st, done) {
     { k: 'motivo', label: 'Motivo', type: 'textarea', req: true, full: true, val: prev.codigo_motivo || '' },
     { k: 'justificante', label: conJ ? 'Justificante (cuál es o dónde está)' : 'Referencia (opcional)', req: conJ, full: true, val: prev.codigo_justificante || '', hint: conJ ? 'Ej. "Incapacidad IMSS folio 123" o "receta enviada por WhatsApp". Puedes adjuntar la foto abajo.' : 'Sin justificante. Si después lo entrega, corrígelo a ' + k.replace('Ab', 'C') + '.' }];
   const fb = fileBox('cod_fb', { title: 'Justificante (foto o PDF)', label: 'Adjuntar justificante' });
-  const m = modal({ title: `${k} · ${fullName(e)}`, body: `<div class="notice n-info"><b>${k}</b>: ${esc(COD[k])} · ${fmtDate(LS.fecha)}.${!medio && tarde ? ' Se guarda en el pase de la mañana y el cierre queda como Ausente: el día completo cuenta una sola vez.' : ''}${medio ? ' No es falta del día completo: queda para revisión de Nómina, sin descuento automático.' : ''}</div>${fieldsHtml(f)}${fb.html}`,
+  const m = modal({ title: `${k} · ${fullName(e)}`, body: `<div class="notice n-info"><b>${k}</b>: ${esc(COD[k])} · ${fmtDate(fecha)}.${!medio && tarde ? ' Se guarda en el pase de la mañana y el cierre queda como Ausente: el día completo cuenta una sola vez.' : ''}${medio ? ' No es falta del día completo: queda para revisión de Nómina, sin descuento automático.' : ''}</div>${fieldsHtml(f)}${fb.html}`,
     actions: [{ label: 'Cancelar' }, { label: 'Guardar', cls: 'primary', run: async ({ el, btn }) => {
       const v = readFields(el, f);
       if (conJ && !v.justificante) throw new Error('Falta: Justificante');
-      const attId = await rpc('asistencia_codigo', { p_emp: e.id, p_fecha: LS.fecha, p_turno: LS.turno, p_codigo: k, p_periodo: v.periodo || null, p_motivo: v.motivo, p_justificante: v.justificante });
+      const attId = await rpc('asistencia_codigo', { p_emp: e.id, p_fecha: fecha, p_turno: turno, p_codigo: k, p_periodo: v.periodo || null, p_motivo: v.motivo, p_justificante: v.justificante });
       const failed = fb.files.length ? await subirJornada({ attendance_id: Array.isArray(attId) ? attId[0] : attId }, fb.files, (i, n) => { btn.textContent = `Subiendo ${i} de ${n}…`; }) : [];
       toast(failed.length ? `Guardado, pero no se subió: ${failed.join('; ')}` : `${k} registrado`, !!failed.length); done && done();
     } }] });
@@ -1581,7 +2263,7 @@ function codigoForm(e, k, st, done) {
 // Formularios de Permiso, Retardo, Desconexión y Otra incidencia (alta y corrección)
 function jornadaForm(e, tipo, x, st, done, pre = {}) {
   x = x || {}; const edit = !!x.id;
-  const fecha = x.fecha || LS.fecha;
+  const fecha = x.fecha || (st && st.fecha) || LS.fecha;
   const regsDia = ((st && st.jor) || {})[e.id] || [];
   const permisos = regsDia.filter((p) => p.tipo === 'permiso' && p.id !== x.id);
   let f = [], aviso = '', btnLabel = edit ? 'Guardar corrección' : 'Guardar';
@@ -1716,6 +2398,340 @@ async function evidenciasJornada(padre, puedeAgregar, done) {
   $$('[data-jp]', m.el).forEach((a) => storageUrl(JR_BUCKET, a.dataset.jp).then((u) => { a.href = u; a.removeAttribute('aria-disabled'); }).catch((er) => { a.classList.add('err'); a.title = er.message; }));
 }
 
+// ───────────────────────── Pase de lista · Gantt ─────────────────────────
+// Pase de lista: empleados × días, agrupados por supervisor. Lee y guarda en las mismas tablas
+// (attendance, asistencia_codigo, jornada_registros) y con las mismas reglas que la lista diaria. Aquí no hay envío ni cierre:
+// cada estado se guarda al elegirlo. Solo escribe cuando la persona elige algo; abrir el tablero no registra nada.
+const TG = { tipo: 'semana', ref: null, area: '', sup: '', grupo: '', D: null, cola: {}, seq: 0, pop: null, irHoy: true, sel: null };   // sel = { id, f }: la celda elegida; de ahí sale la fecha de una incidencia
+const TG_TIPO = { semana: 'Semanal', quincena: 'Quincenal', mes: 'Mensual' };
+const TG_EST = { asistio: 'Asistencia', falta: 'Falta', retardo: 'Retardo', descanso: 'Descanso' };            // Marketing y áreas estándar: los del pase actual
+const TG_COB = { asistio: 'Presente', falta: 'Ausente', salida: 'Salida', descanso: 'Descanso' };              // Cobranza: los del pase actual, más C4/Ab4/C8/Ab8
+const tgKey = (id, f) => id + '|' + f;
+function tgRango() {
+  const r = TG.ref, ym = r.slice(0, 8), fin = ym + String(new Date(Date.UTC(+r.slice(0, 4), +r.slice(5, 7), 0)).getUTCDate()).padStart(2, '0');
+  if (TG.tipo === 'mes') return [ym + '01', fin];
+  if (TG.tipo === 'quincena') return +r.slice(8) <= 15 ? [ym + '01', ym + '15'] : [ym + '16', fin];
+  const lun = addDays(r, -((dowOf(r) + 6) % 7)); return [lun, addDays(lun, 6)];
+}
+// Supervisor de una persona, solo con relaciones que ya existen: quien encabeza su grupo de Líderes; si es de un equipo, el
+// supervisor del grupo de Líderes donde está su líder; y si no hay ese vínculo, el del área cuando el área tiene uno solo.
+function tgSupervisor(e, emps) {
+  const g = S.groups.find((x) => x.id === e.group_id); if (!g) return null;
+  const esSup = (id) => S.profiles.some((p) => p.id === id && p.role === 'supervisor');
+  if (g.tipo === 'lideres' || (g.tl_id && esSup(g.tl_id))) return g.tl_id || null;
+  const lid = g.tl_id && emps.find((x) => x.user_id === g.tl_id);
+  const lg = lid && S.groups.find((x) => x.id === lid.group_id && x.tipo === 'lideres' && x.tl_id);
+  if (lg) return lg.tl_id;
+  const delArea = [...new Set(S.groups.filter((x) => x.active && x.tipo === 'lideres' && x.area_id === g.area_id && x.tl_id && esSup(x.tl_id)).map((x) => x.tl_id))];
+  return delArea.length === 1 ? delArea[0] : null;
+}
+const tgSupNombre = (id) => id ? profName(id) : is('tl') ? 'Supervisor no visible para tu rol' : 'Sin supervisor asignado';
+async function viewTablero() {
+  if (!TG.ref) TG.ref = todayMX();
+  if (is('tl')) {   // suplencias vigentes: mismos días que en la lista diaria
+    S.suplencias = await db('grupo_descansos').select('group_id,fecha').eq('suplente_id', S.me.id).eq('tipo', 'suplente').gte('fecha', addDays(todayMX(), -1)).lte('fecha', todayMX()).is('cancelado_at', 'null').get().catch(() => S.suplencias || []);
+    const miss = S.suplencias.map((x) => x.group_id).filter((id) => !S.groups.some((g) => g.id === id));
+    if (miss.length) S.groups.push(...await db('groups').in('id', [...new Set(miss)]).get().catch(() => []));
+  }
+  if (S.view !== 'tablero') return;
+  TG.irHoy = true; TG.D = null; TG.sel = null;
+  if (is('tl')) Object.assign(TG, { area: '', sup: '', grupo: '' });   // el líder no filtra: siempre ve su equipo completo
+  $('#view').innerHTML = '<div id="tg"></div>';
+  await tgCargar();
+}
+async function tgCargar() {
+  const n = ++TG.seq, [ini, fin] = tgRango(), hoy = todayMX(), hasta = fin < hoy ? fin : hoy, vacio = Promise.resolve([]), hay = ini <= hoy;
+  const box = $('#tg'); if (!box) return;
+  if (!TG.D) box.innerHTML = '<div class="empty">Cargando…</div>'; else box.classList.add('cargando');
+  try {
+    const [emps, att, dias, vacs, jr, rets] = await Promise.all([
+      db('employees').select('id,num_empleado,nombre,apellido_paterno,apellido_materno,puesto,group_id,area_id,status,origen,fecha_ingreso,fecha_baja,user_id').in('status', ['activo', 'alta_pendiente']).order('id').getAll(),
+      hay ? db('attendance').gte('fecha', ini).lte('fecha', hasta).order('fecha').order('id').getAll() : vacio,
+      hay ? db('attendance_days').gte('fecha', ini).lte('fecha', hasta).order('fecha').order('group_id').getAll() : vacio,
+      db('vacaciones').select('id,employee_id,fechas').eq('estado', 'aprobada').eq('tipo', 'disfrute').lte('fecha_inicio', fin).order('id').getAll(),
+      hay ? db('jornada_registros').gte('fecha', ini).lte('fecha', hasta).neq('estado', 'anulada').order('created_at').order('id').getAll() : vacio,
+      db('retiros_lista').select('id,employee_id,ultimo_dia,motivo').eq('estado', 'pendiente').get(),
+      cargarCategorias()
+    ]);
+    if (n !== TG.seq || S.view !== 'tablero') return;
+    const grupos = writableGroups(), gIds = new Set(grupos.map((g) => g.id)), dd = [];
+    for (let d = ini; d <= fin; d = addDays(d, 1)) dd.push(d);
+    const D = { ini, fin, dias: dd, rec: {}, vac: {}, jrs: {}, rev: new Set(), ret: {}, sinGrupo: is('tl') ? 0 : emps.filter((e) => !e.group_id).length };
+    att.forEach((a) => { const x = (D.rec[a.employee_id] = D.rec[a.employee_id] || {}); (x[a.fecha] = x[a.fecha] || {})[a.turno === 'tarde' ? 't' : 'm'] = a; });
+    vacs.forEach((x) => (x.fechas || []).forEach((f) => (D.vac[x.employee_id] = D.vac[x.employee_id] || new Set()).add(f)));
+    jr.forEach((x) => { const y = (D.jrs[x.employee_id] = D.jrs[x.employee_id] || {}); (y[x.fecha] = y[x.fecha] || []).push(x); });
+    dias.forEach((x) => { if (x.reviewed_at) D.rev.add(x.group_id + '|' + x.fecha); });
+    rets.forEach((x) => { D.ret[x.employee_id] = x; });
+    D.emps = emps.filter((e) => gIds.has(e.group_id)).sort(sortName).map((e) => ({ ...e, sup: tgSupervisor(e, emps), g: grupos.find((g) => g.id === e.group_id) }));
+    D.by = Object.fromEntries(D.emps.map((e) => [e.id, e]));
+    TG.D = D; tgPintar();
+  } catch (e) {
+    if (n !== TG.seq || !$('#tg')) return;
+    box.classList.remove('cargando');
+    box.innerHTML = `<div class="notice n-bad">No se pudo cargar el tablero: ${esc(e.message)}</div><button type="button" class="btn" id="tg_re" style="margin-top:10px">Reintentar</button>`;
+    TG.D = null; $('#tg_re').onclick = () => tgCargar();
+  }
+}
+// Por qué no se puede marcar un día (vacío = sí se puede). La base de datos vuelve a validar todo.
+function tgBloqueo(e, f) {
+  const D = TG.D, r = D.ret[e.id];
+  if (esYo(e)) return YO_TXT;
+  if (f > todayMX()) return 'Día futuro: todavía no se registra.';
+  if (!ldLabora(e, f)) return 'Aún no ingresaba (ingreso ' + fmtDate(e.fecha_ingreso) + ').';
+  if (r && f > r.ultimo_dia) return `Retiro solicitado: último día ${fmtDate(r.ultimo_dia)}.`;
+  if (D.vac[e.id] && D.vac[e.id].has(f)) return 'Vacaciones autorizadas por RH: el día queda fijo.';
+  if (D.rev.has(e.group_id + '|' + f) && !is('developer', 'nomina')) return 'Nómina ya revisó este día. Para corregir, pídelo a Nómina.';
+  if (is('tl') && e.g.tl_id !== S.me.id && !(S.suplencias || []).some((x) => x.group_id === e.group_id && x.fecha === f)) return 'Solo cubres este equipo en el día de descanso de su líder.';
+  return '';
+}
+const tgRec = (id, f) => ((TG.D.rec[id] || {})[f]) || {};
+// Estado que se ve en la celda: k = clave del estado principal; mas = datos adicionales del día
+function tgEstado(e, f) {
+  const { m: guardado, t } = tgRec(e.id, f), c = TG.cola[tgKey(e.id, f)], m = c ? c.row : guardado, jrs = (TG.D.jrs[e.id] || {})[f] || [], mas = [];
+  if ((TG.D.vac[e.id] && TG.D.vac[e.id].has(f)) || (m && m.incidencia === 'vacaciones')) return { k: 'vacaciones', txt: 'V', lb: 'Vacaciones', mas, m, t, jrs, c };
+  let k = attKey(m);
+  if (!m && t) k = t.codigo || (t.incidencia === 'descanso' && !t.status ? 'descanso' : null);
+  if (m && m.status && m.incidencia) mas.push(INC[m.incidencia]);
+  if (t && t.status === 'salida') mas.push('Salida anticipada');
+  if (m && t && t.codigo) mas.push(t.codigo + ' en la tarde');
+  if (m && m.aviso) mas.push('Aviso: ' + AVISO[m.aviso]);
+  jrs.forEach((x) => { if (!(x.tipo === 'retardo' && k === 'retardo')) mas.push(JR_TIPO[x.tipo]); });
+  const lb = !k ? 'Sin registro' : COD[k] ? `${k} · ${COD[k].toLowerCase()}` : (esCobranza(e.area_id) ? TG_COB : TG_EST)[k] || ATT[k] || ATT_PM[k] || INC[k];
+  return { k, txt: k ? ATT_SHORT[k] : '', lb, mas, m, t, jrs, c };
+}
+function tgFila(e) {
+  const hoy = todayMX(), est = TG.D.dias.map((f) => tgEstado(e, f)), sf = TG.sel && TG.sel.id === e.id ? TG.sel.f : null;
+  return `<th scope="row" class="tg-n"><button type="button" class="linkbtn" data-tgn title="${esc(fullName(e))}"><b>${esc(fullName(e))}</b></button><span>${is('tl') ? esc(e.puesto || '') : (e.sup ? 'Sup. ' : '') + esc(tgSupNombre(e.sup))}</span>${pendBadge(e)}</th>${TG.D.dias.map((f, i) => {
+    const x = est[i], blq = tgBloqueo(e, f), une = (j) => x.k && !x.c && est[j] && !est[j].c && est[j].k === x.k;
+    const cl = ['tgc', x.k ? 'k-' + x.k : f > hoy ? 'fut' : !ldLabora(e, f) ? 'na' : 'nada', une(i - 1) && 'ul', une(i + 1) && 'ur', blq && 'blq', f === sf && 'act', x.c && x.c.estado].filter(Boolean).join(' ');
+    const al = `${fullName(e)}, ${dayLabel(f)}: ${x.lb}${x.mas.length ? ', ' + x.mas.join(', ') : ''}${x.c ? (x.c.estado === 'error' ? ', no se guardó' : ', guardando') : ''}`;
+    return `<td class="${f === hoy ? 'hoy' : ''}${[0, 6].includes(dowOf(f)) ? ' fin' : ''}"><button type="button" class="${cl}" data-f="${f}" tabindex="${f === (hoy >= TG.D.ini && hoy <= TG.D.fin ? hoy : TG.D.ini) ? 0 : -1}" aria-haspopup="dialog" aria-pressed="${f === sf}" aria-label="${esc(al)}">${x.txt}${x.mas.length ? '<i class="mas"></i>' : ''}</button></td>`; }).join('')}
+    <td class="tg-i"><button type="button" class="btn sm${sf ? ' on' : ''}" data-tgr title="${sf ? `Reportar · ${esc(dayLabel(sf))}` : 'Reportar'}" aria-label="Reportar a ${esc(fullName(e))}${sf ? ', ' + esc(dayLabel(sf)) : ''}">${icon('casos', 15)}<span>Reportar</span></button></td>`;
+}
+const tgHoyTxt = (xs) => { const h = todayMX(), D = TG.D; if (h < D.ini || h > D.fin) return ''; const deb = xs.filter((e) => !sinLista(e.area_id) && ldLabora(e, h) && !(D.ret[e.id] && h > D.ret[e.id].ultimo_dia)); return !deb.length ? '' : ` · hoy ${deb.filter((e) => tgEstado(e, h).k && !TG.cola[tgKey(e.id, h)]).length} de ${deb.length} registrados`; };
+function tgPintar() {
+  const D = TG.D, box = $('#tg'); if (!D || !box) return;
+  tgCerrarPop();
+  const prev = $('.tg-wrap', box), pos = prev && { x: prev.scrollLeft, y: prev.scrollTop }, hoy = todayMX();
+  const uniq = (xs) => [...new Set(xs)], porNombre = (f) => (a, b) => f(a).localeCompare(f(b), 'es');
+  // Cada filtro solo ofrece lo que existe dentro de los anteriores
+  const areas = uniq(D.emps.map((e) => e.area_id)).sort(porNombre(areaName)); if (TG.area && !areas.includes(TG.area)) TG.area = '';
+  const enA = D.emps.filter((e) => !TG.area || e.area_id === TG.area);
+  const sups = uniq(enA.map((e) => e.sup || 'none')).sort((a, b) => (a === 'none') - (b === 'none') || profName(a).localeCompare(profName(b), 'es')); if (TG.sup && !sups.includes(TG.sup)) TG.sup = '';
+  const enS = enA.filter((e) => !TG.sup || (e.sup || 'none') === TG.sup);
+  const gName = (id) => { const g = S.groups.find((x) => x.id === id); return (areas.length > 1 && !TG.area ? areaName(g.area_id) + ' · ' : '') + groupLabel(g) + (g.tipo === 'lideres' && g.tl_id ? ' (' + profName(g.tl_id) + ')' : ''); };
+  const grs = uniq(enS.map((e) => e.group_id)).sort(porNombre(gName)); if (TG.grupo && !grs.includes(TG.grupo)) TG.grupo = '';
+  const vis = enS.filter((e) => !TG.grupo || e.group_id === TG.grupo);
+  const sel = (id, lb, todos, xs, val) => `<label class="field">${lb}<select id="${id}"><option value="">${todos}</option>${xs.map(([k, t]) => `<option value="${k}"${val === k ? ' selected' : ''}>${esc(t)}</option>`).join('')}</select></label>`;
+  if (TG.sel && (!D.dias.includes(TG.sel.f) || !vis.some((e) => e.id === TG.sel.id))) TG.sel = null;
+  const cols = D.dias.length + 2, supDe = TG.sup ? [TG.sup] : sups;
+  const cuerpo = supDe.map((s) => {
+    const del = vis.filter((e) => (e.sup || 'none') === s); if (!del.length) return '';
+    return `<tr class="tg-s"><td colspan="${cols}"><div><b>${is('tl') ? 'Mi equipo' : s === 'none' ? esc(tgSupNombre(null)) : 'Supervisor: ' + esc(profName(s))}</b><span data-res="${s}">${del.length} ${del.length === 1 ? 'persona' : 'personas'}${tgHoyTxt(del)}</span></div></td></tr>`
+      + uniq(del.map((e) => e.group_id)).sort(porNombre(gName)).map((gid) => { const g = S.groups.find((x) => x.id === gid);
+        return `<tr class="tg-g"><td colspan="${cols}"><div>${esc(areaName(g.area_id))} · ${esc(groupLabel(g))}${g.tl_id && g.tipo !== 'lideres' ? ' · Líder ' + esc(profName(g.tl_id)) : ''}</div></td></tr>`
+          + del.filter((e) => e.group_id === gid).map((e) => `<tr data-e="${e.id}">${tgFila(e)}</tr>`).join(''); }).join('');
+  }).join('');
+  const hayCob = vis.some((e) => esCobranza(e.area_id)), hayEst = vis.some((e) => !esCobranza(e.area_id));
+  const ley = (k, t) => `<span><i class="tgc k-${k}">${ATT_SHORT[k]}</i>${esc(t)}</span>`;
+  const corto = (d) => `${Number(d.slice(8))} ${new Intl.DateTimeFormat('es-MX', { timeZone: 'UTC', month: 'short' }).format(new Date(d + 'T12:00:00Z')).replace('.', '')}`;
+  box.classList.remove('cargando');
+  box.innerHTML = `
+  <div class="pagehead"><div><h1>Pase de lista</h1><div class="muted small">Elige el estado en la celda y se guarda al momento. Para una incidencia, selecciona el día y pulsa Reportar.</div></div><div id="tg_st" role="status" aria-live="polite"></div></div>
+  <div class="card pad tg-f">
+    <div class="tg-p"><div class="seg" role="group" aria-label="Periodo">${Object.entries(TG_TIPO).map(([k, l]) => `<button type="button" data-tgt="${k}" class="${TG.tipo === k ? 'on' : ''}" aria-pressed="${TG.tipo === k}">${l}</button>`).join('')}</div>
+      <div class="tg-nav"><button type="button" class="btn sm" id="tg_a" aria-label="Periodo anterior">‹</button><b>${corto(D.ini)} – ${corto(D.fin)} ${D.fin.slice(0, 4)}</b><button type="button" class="btn sm" id="tg_s" aria-label="Periodo siguiente"${D.fin >= hoy ? ' disabled' : ''}>›</button>${hoy < D.ini || hoy > D.fin ? '<button type="button" class="btn sm" id="tg_h">Hoy</button>' : ''}</div></div>
+    ${is('tl') ? '' : `<div class="tg-sel">${sel('tg_ar', 'Área', 'Todas las áreas', areas.map((a) => [a, areaName(a)]), TG.area)}${sel('tg_su', 'Supervisor', 'Todos los supervisores', sups.map((s) => [s, s === 'none' ? tgSupNombre(null) : profName(s)]), TG.sup)}${sel('tg_gr', 'Equipo', 'Todos los equipos', grs.map((g) => [g, gName(g)]), TG.grupo)}</div>`}
+  </div>
+  ${vis.length ? `<div class="tg-wrap t-${TG.tipo}" tabindex="-1"><table class="tg-t"><thead><tr><th class="tg-n" scope="col">Empleado</th>${D.dias.map((f) => `<th scope="col" data-d="${f}" class="${f === hoy ? 'hoy' : ''}${[0, 6].includes(dowOf(f)) ? ' fin' : ''}"><span>${DOW_L[dowOf(f)]}</span>${Number(f.slice(8))}</th>`).join('')}<th class="tg-i" scope="col"><span class="sr-only">Reportar</span></th></tr></thead><tbody>${cuerpo}</tbody></table></div>
+  <div class="tg-ley small">${hayEst ? `<div>${hayCob ? '<b>Marketing y otras áreas</b>' : ''}${Object.entries(TG_EST).map(([k, t]) => ley(k, t)).join('')}${ley('permiso', 'Permiso')}${ley('inactividad', 'Inactividad')}${ley('vacaciones', 'Vacaciones')}</div>` : ''}
+    ${hayCob ? `<div>${hayEst ? '<b>Cobranza</b>' : ''}${Object.entries(TG_COB).map(([k, t]) => ley(k, t)).join('')}${Object.entries(COD).map(([k, t]) => ley(k, t)).join('')}${ley('vacaciones', 'Vacaciones')}</div>` : ''}
+    <div class="muted">El punto en una celda indica que ese día tiene algo más: incidencia, aviso o salida anticipada.</div></div>`
+    : `<div class="card empty">${D.emps.length ? 'Nadie coincide con esos filtros.' : is('tl') ? 'Aún no tienes personal en tu equipo.' : 'No hay personal con equipo en tus áreas.'}</div>`}
+  ${D.sinGrupo ? `<div class="small muted" style="margin-top:8px">${D.sinGrupo} ${D.sinGrupo === 1 ? 'persona sin equipo no aparece' : 'personas sin equipo no aparecen'} en el pase de lista.</div>` : ''}`;
+  const ir = (ref) => { TG.ref = ref; TG.irHoy = true; tgCargar(); };
+  $$('[data-tgt]', box).forEach((b) => b.onclick = () => { if (TG.tipo === b.dataset.tgt) return; TG.tipo = b.dataset.tgt; ir(hoy >= D.ini && hoy <= D.fin ? hoy : D.ini); });
+  $('#tg_a').onclick = () => ir(addDays(D.ini, -1)); $('#tg_s').onclick = () => ir(addDays(D.fin, 1)); if ($('#tg_h')) $('#tg_h').onclick = () => ir(hoy);
+  if (!is('tl')) {
+  $('#tg_ar').onchange = (ev) => { TG.area = ev.target.value; tgPintar(); };
+  $('#tg_su').onchange = (ev) => { TG.sup = ev.target.value; tgPintar(); };
+  $('#tg_gr').onchange = (ev) => { TG.grupo = ev.target.value; tgPintar(); };
+  }
+  tgIndicador();
+  const w = $('.tg-wrap', box); if (!w) return;
+  if (TG.irHoy) { const h = $('th.hoy', w); if (h) w.scrollLeft = Math.max(0, h.offsetLeft + h.offsetWidth - w.clientWidth + $('thead .tg-i', w).offsetWidth + 8); TG.irHoy = false; }
+  else if (pos) { w.scrollLeft = pos.x; w.scrollTop = pos.y; }
+  tgEventos(w);
+}
+function tgEventos(w) {
+  const de = (el) => { const b = el.closest && el.closest('.tgc[data-f]'); return b && w.contains(b) ? b : null; };
+  let abrir = null;
+  w.addEventListener('pointerover', (ev) => { if (ev.pointerType !== 'mouse') return; const b = de(ev.target); if (!b) return;
+    clearTimeout(abrir); if (TG.pop && TG.pop.btn === b) { clearTimeout(TG.cerrar); return; } if (TG.pop && TG.pop.fijo) return;
+    abrir = setTimeout(() => { if (b.isConnected) tgPop(b); }, TG.pop ? 180 : 90); });
+  w.addEventListener('pointerout', (ev) => { if (ev.pointerType !== 'mouse') return; clearTimeout(abrir); tgSoltar(); });
+  w.addEventListener('click', (ev) => {
+    const b = de(ev.target); if (b) { clearTimeout(abrir); tgMarcar(b); return tgPop(b, true, ev.detail === 0); }
+    const tr = ev.target.closest('tr[data-e]'); if (!tr) return; const e = TG.D.by[tr.dataset.e];
+    if (ev.target.closest('[data-tgr]')) return tgReportar(e);
+    if (ev.target.closest('[data-tgn]')) return modal({ title: fullName(e), body: `<div class="kv"><span>Supervisor</span><span>${esc(tgSupNombre(e.sup))}</span><span>Área</span><span>${esc(areaName(e.area_id))}</span><span>Equipo</span><span>${esc(groupLabel(e.g))}${e.g.tl_id ? ' · ' + esc(profName(e.g.tl_id)) : ''}</span><span>Puesto</span><span>${esc(e.puesto || '—')}</span><span>Ingreso</span><span>${fmtDate(e.fecha_ingreso)}</span></div>`, actions: [{ label: 'Cerrar' }] });
+  });
+  w.addEventListener('keydown', (ev) => {
+    const b = de(ev.target), d = { ArrowLeft: [0, -1], ArrowRight: [0, 1], ArrowUp: [-1, 0], ArrowDown: [1, 0] }[ev.key]; if (!b || !d) return;
+    ev.preventDefault(); const f = addDays(b.dataset.f, d[1]), trs = $$('tr[data-e]', w), tr = trs[trs.indexOf(b.closest('tr')) + d[0]], x = tr && $(`[data-f="${f}"]`, tr);
+    if (x) { tgCerrarPop(); x.focus(); }
+  });
+  w.addEventListener('scroll', () => tgCerrarPop(), { passive: true });
+}
+// Una sola celda elegida en todo el tablero: al elegir otra (del mismo o de otro colaborador) se quita la anterior
+function tgMarcar(b) {
+  tgDesmarcar(); if (!b) return;
+  const tr = b.closest('tr'), e = TG.D.by[tr.dataset.e], r = $('[data-tgr]', tr); TG.sel = { id: e.id, f: b.dataset.f };
+  b.classList.add('act'); b.setAttribute('aria-pressed', 'true');
+  r.classList.add('on'); r.title = 'Reportar · ' + dayLabel(TG.sel.f); r.setAttribute('aria-label', `Reportar a ${fullName(e)}, ${dayLabel(TG.sel.f)}`);
+}
+function tgDesmarcar() {
+  TG.sel = null;
+  $$('#tg .tgc.act').forEach((x) => { x.classList.remove('act'); x.setAttribute('aria-pressed', 'false'); });
+  $$('#tg [data-tgr].on').forEach((x) => { x.classList.remove('on'); x.title = 'Reportar'; x.setAttribute('aria-label', 'Reportar a ' + fullName(TG.D.by[x.closest('tr').dataset.e])); });
+}
+const tgSoltar = () => { clearTimeout(TG.cerrar); if (TG.pop && !TG.pop.fijo) TG.cerrar = setTimeout(tgCerrarPop, 240); };
+function tgCerrarPop() { clearTimeout(TG.cerrar); if (!TG.pop) return; TG.pop.btn.classList.remove('sel'); TG.pop.el.remove(); TG.pop = null; }
+document.addEventListener('pointerdown', (ev) => { if (TG.pop && !TG.pop.el.contains(ev.target) && !TG.pop.btn.contains(ev.target)) tgCerrarPop(); });
+document.addEventListener('keydown', (ev) => { if (ev.key === 'Escape' && TG.pop) { const b = TG.pop.btn; tgCerrarPop(); b.focus(); } });
+window.addEventListener('hashchange', tgCerrarPop);
+window.addEventListener('beforeunload', (ev) => { if (Object.keys(TG.cola).length) { ev.preventDefault(); ev.returnValue = ''; } });
+function tgPop(btn, fijo = false, teclado = false) {
+  if (TG.pop && TG.pop.btn === btn) { TG.pop.fijo = TG.pop.fijo || fijo; clearTimeout(TG.cerrar); if (teclado) { const o = $('button:not(:disabled)', TG.pop.el); if (o) o.focus(); } return; }
+  tgCerrarPop();
+  const e = TG.D.by[btn.closest('tr').dataset.e], f = btn.dataset.f, x = tgEstado(e, f), blq = tgBloqueo(e, f), cob = esCobranza(e.area_id), c = x.c, dis = c && c.estado === 'guardando' ? ' disabled' : '';
+  const op = (k, l) => { const on = !!x.m && (k === 'descanso' ? !x.m.status && x.m.incidencia === 'descanso' : x.m.status === k && !x.m.codigo); return `<button type="button" class="tgo${on ? ' on' : ''}" data-o="${k}" aria-pressed="${on}"${dis}><i class="k-${k}">${ATT_SHORT[k]}</i>${esc(l)}</button>`; };
+  const nota = x.m && !c ? [x.m.comentario, x.m.codigo_motivo && 'Motivo: ' + x.m.codigo_motivo, x.m.codigo_justificante && 'Justificante: ' + x.m.codigo_justificante].filter(Boolean).join(' · ') : '';
+  const el = document.createElement('div'); el.className = 'tg-pop'; el.setAttribute('role', 'dialog'); el.setAttribute('aria-label', `Asistencia de ${fullName(e)}, ${dayLabel(f)}`);
+  el.innerHTML = `<div class="tg-ph"><b>${esc(fullName(e))}</b><span>${esc(dayLabel(f))} · ${esc(x.lb)}</span></div>
+    ${c && c.estado === 'error' ? `<div class="notice n-bad"><b>No se guardó.</b> ${esc(c.msg)}</div><div class="row"><button type="button" class="btn sm primary grow" data-re>Reintentar</button><button type="button" class="btn sm" data-des>Descartar</button></div>` : ''}
+    ${blq ? `<div class="small muted">${esc(blq)}</div>` : `<div class="tg-os">${Object.entries(cob ? TG_COB : TG_EST).map(([k, l]) => op(k, l)).join('')}</div>
+      ${cob ? `<div class="tg-cs">${Object.entries(COD).map(([k, t]) => `<button type="button" class="tgo${x.m && x.m.codigo === k ? ' on' : ''}" data-c="${k}" title="${esc(t)}" aria-label="${k}: ${esc(t)}" aria-pressed="${!!(x.m && x.m.codigo === k)}"${dis}><i class="k-${k}">${k}</i></button>`).join('')}</div>` : ''}`}
+    ${x.mas.length ? `<div class="small"><b>Además:</b> ${esc(x.mas.join(' · '))}</div>` : ''}${nota ? `<div class="small muted">${esc(nota)}</div>` : ''}
+    ${x.m && !c && x.m.updated_at ? `<div class="small muted">Último cambio: ${esc(profName(x.m.updated_by))} · ${fmtDateTime(x.m.updated_at)}</div>` : ''}`;
+  document.body.appendChild(el); btn.classList.add('sel');
+  if (innerWidth > 560) {   // en celular lo coloca el CSS, abajo
+    const r = btn.getBoundingClientRect(), h = el.offsetHeight, w = el.offsetWidth;
+    el.style.left = Math.max(8, Math.min(innerWidth - w - 8, r.left + r.width / 2 - w / 2)) + 'px';
+    el.style.top = (r.bottom + h + 8 < innerHeight ? r.bottom + 1 : Math.max(8, r.top - h - 1)) + 'px';
+  }
+  TG.pop = { el, btn, fijo };
+  el.addEventListener('pointerenter', () => clearTimeout(TG.cerrar)); el.addEventListener('pointerleave', (ev) => { if (ev.pointerType === 'mouse') tgSoltar(); });
+  $$('[data-o]', el).forEach((b) => b.onclick = (ev) => tgElegir(e, f, b.dataset.o, ev.detail === 0));
+  $$('[data-c]', el).forEach((b) => b.onclick = () => {   // C4/Ab4/C8/Ab8: la base pide motivo (y justificante en C), con el formulario de siempre
+    tgCerrarPop(); const m = tgRec(e.id, f).m;
+    codigoForm(e, b.dataset.c, { fecha: f, turno: 'manana', recM: { [e.id]: m }, rec: { [e.id]: m } }, () => { delete TG.cola[tgKey(e.id, f)]; tgCargar(); }); });
+  if ($('[data-re]', el)) $('[data-re]', el).onclick = () => { tgCerrarPop(); tgMandar(e, f, c.row); };
+  if ($('[data-des]', el)) $('[data-des]', el).onclick = () => { tgCerrarPop(); delete TG.cola[tgKey(e.id, f)]; tgRepintar(e); };
+  if (teclado) { const o = $('button:not(:disabled)', el); if (o) o.focus(); }
+}
+// Mismas combinaciones que los botones de la lista diaria
+function tgElegir(e, f, k, teclado) {
+  const cur = tgRec(e.id, f).m, c = TG.cola[tgKey(e.id, f)], cob = esCobranza(e.area_id); tgCerrarPop();
+  if (c && c.estado === 'guardando') return;
+  const ya = cur && (k === 'descanso' ? !cur.status && cur.incidencia === 'descanso' : cur.status === k && !cur.codigo);
+  if (ya) { if (c) { delete TG.cola[tgKey(e.id, f)]; tgRepintar(e); } return; }   // ya está así: no se vuelve a registrar
+  const patch = k === 'descanso' ? { status: null, aviso: null, incidencia: 'descanso', comentario: null } : { status: k, ...(cur && cur.incidencia === 'descanso' ? { incidencia: null, comentario: null } : {}) };
+  tgMandar(e, f, tgRow(e, f, cob ? { ...patch, codigo: null } : patch), teclado);
+}
+function tgRow(e, f, patch) {
+  const cur = tgRec(e.id, f).m || {};
+  const row = { employee_id: e.id, fecha: f, turno: 'manana', status: cur.status || null, aviso: cur.aviso || null, incidencia: cur.incidencia || null, comentario: cur.comentario || null, incidencias: cur.incidencias || [], ...patch };
+  if (!row.incidencia) row.comentario = null;
+  return row;
+}
+// Un registro por persona, día y turno: si ya existe se actualiza, nunca se duplica
+async function tgEnviar(row) {
+  const [r] = await db('attendance').insert([row], { onConflict: 'employee_id,fecha,turno' });
+  if (!r) throw new Error('El servidor no confirmó el registro.');
+  if (TG.D) { const x = (TG.D.rec[r.employee_id] = TG.D.rec[r.employee_id] || {}); (x[r.fecha] = x[r.fecha] || {}).m = r; }
+}
+async function tgMandar(e, f, row, teclado) {
+  const k = tgKey(e.id, f); if (TG.cola[k] && TG.cola[k].estado === 'guardando') return;
+  const c = TG.cola[k] = { estado: 'guardando', row, e, f }; TG.guardado = false; tgRepintar(e, teclado && f);
+  try { await tgEnviar(row); if (TG.cola[k] === c) delete TG.cola[k]; TG.guardado = true; }
+  catch (er) { c.estado = 'error'; c.msg = er.message; logErr(er.message); }
+  tgRepintar(e);
+}
+function tgRepintar(e, foco) {
+  const tr = $(`#tg tr[data-e="${e.id}"]`);
+  if (tr && TG.D && TG.D.by[e.id]) {
+    const a = document.activeElement, act = foco || (a && tr.contains(a) && a.dataset.f);
+    if (TG.pop && tr.contains(TG.pop.btn)) tgCerrarPop();
+    tr.innerHTML = tgFila(TG.D.by[e.id]); if (act) { const b = $(`[data-f="${act}"]`, tr); if (b) b.focus({ preventScroll: true }); }
+    const s = TG.D.by[e.id].sup || 'none', r = $(`#tg [data-res="${s}"]`);
+    if (r) { const xs = $$('#tg tr[data-e]').map((x) => TG.D.by[x.dataset.e]).filter((x) => (x.sup || 'none') === s); r.textContent = `${xs.length} ${xs.length === 1 ? 'persona' : 'personas'}${tgHoyTxt(xs)}`; }
+  }
+  tgIndicador();
+}
+function tgIndicador() {
+  const box = $('#tg_st'); if (!box) return;
+  const cs = Object.values(TG.cola), g = cs.filter((c) => c.estado === 'guardando').length, er = cs.filter((c) => c.estado === 'error');
+  box.innerHTML = er.length ? `<span class="badge b-bad">${er.length} sin guardar</span> <button type="button" class="btn sm" id="tg_rt">Reintentar</button>` : g ? `<span class="badge b-acc">Guardando${g > 1 ? ' ' + g : ''}…</span>` : TG.guardado ? '<span class="badge b-ok">✓ Guardado</span>' : '';
+  if ($('#tg_rt')) $('#tg_rt').onclick = () => er.forEach((c) => tgMandar(c.e, c.f, c.row));
+}
+// Incidencias operativas de una persona, con los formularios y tablas que ya usa el pase de lista. No crean un caso.
+const TI_COB = { permiso: 'Permiso', retardo: 'Retardo', desconexion: 'Desconexión', ausencia: 'Ausencia', otra: 'Otra incidencia' };
+const TI_EST = { permiso: 'Permiso', retardo: 'Retardo', ausencia: 'Ausencia', inactividad: 'Inactividad', salida: 'Salida anticipada' };   // Marketing y otras áreas: lo que su registro admite hoy
+function tgReportar(e) {
+  if (TG.sel && TG.sel.id !== e.id) tgDesmarcar();   // la celda elegida era de otra persona
+  const f = TG.sel ? TG.sel.f : null, t0 = Date.now();
+  const m = modal({ title: 'Reportar · ' + fullName(e), wide: true, body: `<div class="kv"><span>Colaborador</span><span><b>${esc(fullName(e))}</b> · ${esc(areaName(e.area_id))} · ${esc(groupLabel(e.g))}</span><span>Día elegido</span><span>${f ? `<b>${esc(dayLabel(f))}</b>${f === todayMX() ? ' (hoy)' : ''}` : 'Ninguno'}</span><span>Registra</span><span>${esc(S.me.full_name || '')}</span></div>
+    <section class="tr-s"><h3>Incidencia del día</h3><div id="ti_b"></div></section>${canReportCase() ? '<section class="tr-s"><h3>Solicitud a RH</h3><div id="sr_b"></div></section>' : ''}`, actions: [{ label: 'Cerrar' }] });
+  m.el.addEventListener('mousedown', (ev) => { if (Date.now() - t0 < 400) ev.stopImmediatePropagation(); }, true);   // un doble clic en Reportar no cierra el panel
+  tgIncidencia(e, f, m); if (canReportCase()) tgSolicitudes(e, m);
+}
+function tgIncidencia(e, f, m) {
+  const D = TG.D, cob = esCobranza(e.area_id), blq = f && tgBloqueo(e, f);
+  if (!f || blq) { $('#ti_b', m.el).innerHTML = `<div class="notice ${f ? 'n-warn' : 'n-info'}">${f ? esc(blq) : `Primero selecciona en el tablero el día de ${esc(fullName(e))}. Después pulsa Reportar.`}</div>`; return; }
+  const listo = () => { tgCargar(); };
+  const pasar = (fn) => { m.close(); fn(); };   // un formulario a la vez
+  const guardar = async (patch, msg) => { await tgEnviar(tgRow(e, f, patch)); delete TG.cola[tgKey(e.id, f)]; tgRepintar(e); toast(msg); };
+  const draw = () => {
+    const { m: r, t } = tgRec(e.id, f), jrs = (D.jrs[e.id] || {})[f] || [], sal = !!(t && t.status === 'salida'), st = { fecha: f, turno: 'manana', recM: { [e.id]: r }, rec: { [e.id]: r }, recT: { [e.id]: t }, jor: { [e.id]: jrs } };
+    const on = { permiso: r && r.incidencia === 'permiso', inactividad: r && r.incidencia === 'inactividad', retardo: r && r.status === 'retardo', ausencia: r && (r.status === 'falta' || r.codigo), salida: sal };
+    const b = $('#ti_b', m.el);
+    b.innerHTML = `<div class="ti-t">${Object.entries(cob ? TI_COB : TI_EST).map(([k, l]) => `<button type="button" class="btn${!cob && on[k] ? ' primary' : ''}" data-ti="${k}"${k === 'salida' && !presenteManana(r) ? ' disabled title="Primero marca su asistencia de ese día"' : ''}>${l}</button>`).join('')}</div>
+      ${jrs.length ? `<div class="jr-list">${jrs.map((x) => { const [el, bc] = JR_ESTADO[x.estado] || ['', '']; return `<div class="jr-item"><b>${esc(jrResumen(x))}</b> <span class="badge ${bc}" style="justify-self:start;align-self:flex-start">${esc(el)}</span>${x.motivo || x.descripcion ? `<div class="small">${esc(x.motivo || x.descripcion)}</div>` : ''}<div class="small muted">Registró ${esc(profName(x.created_by))} · ${fmtDateTime(x.created_at)}</div><div class="row" style="gap:6px;margin-top:6px">${x.nomina_revisado_at ? '<span class="badge b-ok">Revisado por Nómina</span>' : `${['pendiente_regreso', 'abierta'].includes(x.estado) ? `<button type="button" class="btn sm primary" data-jx="reg" data-id="${x.id}">${x.estado === 'abierta' ? 'Registrar reincorporación' : 'Registrar regreso'}</button>` : ''}<button type="button" class="btn sm" data-jx="edit" data-id="${x.id}">Corregir</button><button type="button" class="btn sm ghost danger" data-jx="anular" data-id="${x.id}">Anular</button>`}<button type="button" class="btn sm ghost" data-jx="arch" data-id="${x.id}">Evidencias</button></div></div>`; }).join('')}</div>` : ''}
+      ${r && r.incidencia && r.comentario ? `<div class="inc-note"><div class="small muted">${esc(INC[r.incidencia])}</div><div>${esc(r.comentario)}</div></div>` : ''}
+      ${!jrs.length && !(r && r.incidencia && r.comentario) ? '<div class="small muted">Sin incidencias registradas en esta fecha.</div>' : ''}
+      ${cob ? '' : `<div class="small muted">Desconexión y Otra incidencia solo se pueden guardar en Cobranza.</div>`}`;
+    const comentario = (k) => { const tiene = r && r.incidencia === k, fs = [{ k: 'comentario', label: 'Descripción', type: 'textarea', req: true, full: true, val: tiene ? r.comentario || '' : '', hint: 'Obligatoria. Explica el motivo de la incidencia.' }];
+      modal({ title: `${INC[k]} · ${fullName(e)} · ${dayLabel(f)}`, body: fieldsHtml(fs), actions: [{ label: 'Cancelar' }, ...(tiene ? [{ label: 'Quitar incidencia', cls: 'danger', run: async () => { if (!r.status) throw new Error('Primero marca su asistencia de ese día; el registro no puede quedar vacío.'); await guardar({ incidencia: null, comentario: null }, 'Incidencia quitada'); } }] : []),
+        { label: 'Guardar', cls: 'primary', run: async ({ el }) => { const v = readFields(el, fs); await guardar({ incidencia: k, comentario: v.comentario }, 'Incidencia guardada'); } }] }); };
+    const estado = (k, l) => modal({ title: `${l} · ${fullName(e)}`, body: `<div class="notice n-info">El ${esc(dayLabel(f))} queda como <b>${TG_EST[k]}</b> en su asistencia. En ${esc(areaName(e.area_id))} este registro no lleva descripción ni evidencia.</div>`, actions: [{ label: 'Cancelar' }, { label: `Marcar ${TG_EST[k]}`, cls: 'primary', run: async () => { await guardar({ status: k, ...(r && r.incidencia === 'descanso' ? { incidencia: null, comentario: null } : {}) }, `${TG_EST[k]} registrada`.replace('Retardo registrada', 'Retardo registrado')); } }] });
+    const codigos = () => { const x = modal({ title: 'Ausencia · ' + fullName(e), body: `<div class="req-list">${Object.entries(COD).map(([k, d]) => `<button type="button" class="req-row" data-co="${k}"><b style="min-width:34px">${k}</b><span class="grow">${esc(d)}</span><span class="go" aria-hidden="true">›</span></button>`).join('')}</div>`, actions: [{ label: 'Cancelar' }] });
+      $$('[data-co]', x.el).forEach((y) => y.onclick = () => { x.close(); codigoForm(e, y.dataset.co, st, () => { delete TG.cola[tgKey(e.id, f)]; listo(); }); }); };
+    $$('[data-ti]', b).forEach((x) => x.onclick = () => { const k = x.dataset.ti;
+      if (k === 'salida') return salidaAnticipada(e.id, st, () => { const y = (D.rec[e.id] = D.rec[e.id] || {}); if (st.recT[e.id]) (y[f] = y[f] || {}).t = st.recT[e.id]; tgRepintar(e); if (m.el.isConnected) draw(); }, x);
+      pasar(() => cob ? (k === 'ausencia' ? codigos() : jornadaForm(e, k, null, st, listo)) : k === 'ausencia' ? estado('falta', 'Ausencia') : k === 'retardo' ? estado('retardo', 'Retardo') : comentario(k)); });
+    $$('[data-jx]', b).forEach((x) => x.onclick = () => pasar(() => { const j = jrs.find((y) => y.id === x.dataset.id);
+      ({ reg: () => regresoForm(e, j, st, listo), edit: () => jornadaForm(e, j.tipo, j, st, listo), anular: () => anularJornada(e, j, listo), arch: () => evidenciasJornada({ registro_id: j.id }, true, listo).catch((er) => toast(er.message, true)) })[x.dataset.jx](); }));
+  };
+  draw();
+}
+// Solicitudes formales: cada una genera un caso con folio. Supervisión pide el cambio de grupo por su vía de siempre (RH acepta o rechaza en Personal).
+function tgSolicitudes(e, m) {
+  const box = $('#sr_b', m.el);
+  if (e.status !== 'activo') { box.innerHTML = '<div class="notice n-warn">Su alta sigue pendiente: las solicitudes a RH son para personal activo.</div>'; return; }
+  const desc = { acta: 'Hechos, fechas y evidencias', carta: 'Hechos, fechas y evidencias', baja: 'Renuncia, despido o abandono', cambio_equipo: 'A otro equipo de ' + areaName(e.area_id) };
+  box.innerHTML = `<div class="tr-r">${Object.entries(SOL_RH).map(([k, l]) => `<button type="button" class="btn" data-sr="${k}"><b>${l}</b><span data-sd="${k}">${esc(desc[k])}</span></button>`).join('')}</div><div id="sr_ab"></div>`;
+  const enviada = async (id) => { const [c] = await db('cases').select('folio').eq('id', id).get().catch(() => []); toast(`Solicitud ${c ? '#' + c.folio + ' ' : ''}enviada a RH · síguela en Casos`); if (S.view === 'tablero') tgCargar(); };
+  $$('[data-sr]', m.el).forEach((b) => b.onclick = () => { const k = b.dataset.sr; m.close();
+    if (k === 'cambio_equipo' && is('supervisor')) return cambioEquipoForm(e, () => {}, 'Cambio de grupo');
+    requestForm({ employee: e, tipo: k, rh: true, onDone: enviada }); });
+  Promise.all([db('cases').select('id,folio,status,solicitud_lider,riesgo_tipo,kind,created_at').eq('employee_id', e.id).neq('status', 'cerrado').order('created_at', false).get(), bajaActiva(e.id)]).then(([cs, ya]) => {
+    if (!m.el.isConnected) return;
+    if (ya) { $('[data-sr="baja"]', m.el).disabled = true; $('[data-sd="baja"]', m.el).textContent = ya; }
+    if (cs.length) $('#sr_ab', m.el).innerHTML = `<div class="eyebrow" style="margin:12px 0 6px">En seguimiento</div>${cs.map((c) => `<div class="row small" style="gap:8px;padding:4px 0"><b>#${c.folio}</b><span class="grow">${esc((c.solicitud_lider && SOL_RH[c.solicitud_lider]) || caseType(c))} · ${fmtDate(fechaMx(c.created_at))}</span>${caseBadge(c.status)}</div>`).join('')}`;
+  }).catch((er) => { if (m.el.isConnected) $('#sr_ab', m.el).innerHTML = `<div class="small muted">No se pudo consultar el seguimiento: ${esc(er.message)}</div>`; });
+}
+
 // ───────────────────────── Personal ─────────────────────────
 const PS = { q: '', area: '', group: '', status: 'activo' };
 let EMP_CACHE = [];
@@ -1738,6 +2754,20 @@ function abAntig(dias) {
   if (dias == null || dias < 0) return '';
   const a = Math.floor(dias / 365), m = Math.floor((dias % 365) / 30.4), d = Math.round(dias - a * 365 - m * 30.4);
   return [a && `${a} año${a > 1 ? 's' : ''}`, m && `${m} mes${m > 1 ? 'es' : ''}`, (!a && d) && `${d} día${d > 1 ? 's' : ''}`].filter(Boolean).join(' ') || '0 días';
+}
+// Solicitud de cambio de equipo según el puesto: autoriza Dirección o Coordinación, aplica Administración de Personal
+function cambioAcc(x) {
+  const aut = !!x.autorizado_at, mia = x.solicitado_by === S.me.id, dev = is('developer');
+  return `<span class="badge ${aut ? 'b-ok' : 'b-warn'}">${aut ? 'Autorizado por ' + esc(profName(x.autorizado_by)) : 'Falta autorización'}</span>${fac('autoriza') || (fac('gestiona') && !is('director')) ? `<button type="button" class="btn sm" data-cer="${x.id}">Rechazar</button>` : ''}${!aut && !mia && fac('autoriza') ? `<button type="button" class="btn sm primary" data-ceu="${x.id}">Autorizar</button>` : ''}${fac('gestiona') && (dev || (aut && x.autorizado_by !== S.me.id)) ? `<button type="button" class="btn sm primary" data-cea="${x.id}">Aplicar cambio</button>` : ''}`;
+}
+async function movimientosEquipo() {
+  const f = [{ k: 'd', label: 'Desde', type: 'date', val: addDays(todayMX(), -30), req: true }, { k: 'h', label: 'Hasta', type: 'date', val: todayMX(), req: true }], pago = fac('consulta_pago');
+  const m = modal({ title: 'Movimientos de equipo', wide: true, body: `${fieldsHtml(f)}<div id="me_l" style="margin-top:12px"><div class="empty">Cargando…</div></div>`, actions: [{ label: 'Cerrar' }, { label: 'Consultar', cls: 'primary', run: async () => { await trae(); return false; } }] });
+  const trae = async () => {
+    const v = readFields(m.el, f), xs = await rpc('movimientos_equipo', { p_desde: v.d, p_hasta: v.h });
+    $('#me_l', m.el).innerHTML = xs.length ? `<div class="scrollx"><table class="tbl"><thead><tr><th>Fecha</th><th>Persona</th><th>Equipo anterior</th><th>Equipo nuevo</th><th>Motivo</th><th>Usuario</th>${pago ? '<th>Quincena</th>' : ''}</tr></thead><tbody>${xs.map((x) => `<tr><td>${fmtDateTime(x.fecha)}</td><td><b>${esc(x.colaborador)}</b><br><span class="small muted">${esc(x.num_empleado || 's/n')} · ${esc(x.area || '')}</span></td><td>${esc(x.de_equipo)}</td><td>${esc(x.a_equipo)}</td><td>${esc(x.motivo || 'Sin motivo registrado')}</td><td>${esc(x.usuario || '—')}${x.solicito ? `<br><span class="small muted">Pidió ${esc(x.solicito)}${x.autorizo ? ' · autorizó ' + esc(x.autorizo) : ''}</span>` : ''}</td>${pago ? `<td class="small">${esc(x.quincena || 'Sin quincena generada')}</td>` : ''}</tr>`).join('')}</tbody></table></div>` : '<div class="empty">Sin movimientos en esas fechas</div>';
+  };
+  trae().catch((e) => { $('#me_l', m.el).innerHTML = `<div class="notice n-bad">${esc(e.message)}</div>`; });
 }
 async function reporteAltasBajas() {
   const t = todayMX();
@@ -1819,6 +2849,8 @@ async function viewPersonal() {
     db('faltas_30d').get()
   ]);
   emps.sort(sortName); EMP_CACHE = emps;
+  const enBolsa = is('tl', 'supervisor', 'rh_general', 'rh_area', 'developer') ? await rpc('sin_equipo').catch(() => []) : [];
+  const miEq = is('tl') ? miEquipoTL() : null, reclamables = miEq ? enBolsa.filter((x) => x.area_id === miEq.area_id) : [];
   const fx = Object.fromEntries(faltas.map((f) => [f.employee_id, f.faltas]));
   const [retiros, cambios] = is('tl') ? [[], []] : await Promise.all([
     db('retiros_lista').eq('estado', 'pendiente').order('created_at').get().catch(() => []),
@@ -1834,7 +2866,7 @@ async function viewPersonal() {
   const leadEmp = (g) => (g.tl_id ? emps.find((e) => e.user_id && e.user_id === g.tl_id) : null);
   const leadName = (g) => { const le = leadEmp(g); if (le) return fullName(le); if (g.tl_id) return profName(g.tl_id); return g.name; };
   const leadPuesto = (g) => { const le = leadEmp(g); return le ? (le.puesto || 'Sin puesto') : ''; };
-  const leadPend = (g) => !!(g.tl_id && !leadEmp(g));
+  const leadPend = (g) => !is('tl') && !!(g.tl_id && !leadEmp(g));   // el vínculo del líder lo resuelve RH
   const membersOf = (gid) => emps.filter((e) => e.group_id === gid);
   const matchQ = (e) => { const q = norm(PS.q); return !q || norm(fullName(e) + ' ' + (e.num_empleado || '') + ' ' + (e.puesto || '')).includes(q); };
   // El buscador también encuentra por nombre de equipo o de líder: en ese caso se muestran todos sus integrantes
@@ -1854,7 +2886,7 @@ async function viewPersonal() {
   const nSinEquipo = emps.filter((e) => ['activo', 'alta_pendiente'].includes(e.status) && !e.group_id).length;
   const nLidSinUser = opGroups.filter((g) => g.active && g.tl_id && !leadEmp(g)).length;
   const nEqSinLider = opGroups.filter((g) => g.active && !g.tl_id).length;
-  const nPend = nSinEquipo + nLidSinUser + nEqSinLider;
+  const nPend = is('tl') ? reclamables.length : nSinEquipo + nLidSinUser + nEqSinLider;
   const areaSum = areas.map((a) => esc(a.name) + ' ' + actEmps.filter((e) => e.area_id === a.id).length).join(' + ') + ' = ' + counts.activo;
   const statBadge = (e) => (statusBadge(e.status) || '');
   const memberRow = (e) => `<button type="button" class="item" data-id="${e.id}" style="box-shadow:none">
@@ -1864,15 +2896,15 @@ async function viewPersonal() {
 
   v.innerHTML = `
   <div class="pagehead"><div><h1>Personal</h1><div class="muted small">${counts.activo} activos${counts.alta_pendiente ? ` · <b style="color:var(--warn)">${counts.alta_pendiente} altas pendientes</b>` : ''}</div></div>
-    <div class="row" style="gap:6px">${is('developer', 'director', 'rh_general', 'rh_area') ? '<button class="btn" id="repAB">Reporte altas / bajas</button>' : ''}${canRequest ? '<button class="btn" id="bandDatos">Datos pendientes</button>' : ''}${canRequest ? `<button class="btn primary" id="newEmp">${is('developer') ? '+ Nuevo ingreso' : '+ Solicitar alta'}</button>` : ''}${is('tl') ? '<button class="btn" id="altaMasLider">+ Alta masiva</button><button class="btn primary" id="altaIndLider">+ Alta individual</button>' : ''}</div></div>
+    <div class="row" style="gap:6px">${is('developer', 'director', 'rh_general', 'rh_area') ? '<button class="btn" id="repAB">Reporte altas / bajas</button>' : ''}${CFG.puestos && fac('consulta') ? '<button class="btn" id="movEq">Movimientos de equipo</button>' : ''}${canRequest ? '<button class="btn" id="bandDatos">Datos pendientes</button>' : ''}${canRequest ? `<button class="btn primary" id="newEmp">${is('developer') ? '+ Nuevo ingreso' : '+ Solicitar alta'}</button>` : ''}${is('tl') ? '<button class="btn" id="altaMasLider">+ Alta masiva</button><button class="btn primary" id="altaIndLider">+ Alta individual</button>' : ''}</div></div>
   ${retiros.length ? `<div class="card pad" style="margin-bottom:12px;border-color:var(--warn)"><div class="eyebrow" style="margin-bottom:6px;color:var(--warn)">Retiros de lista solicitados (${retiros.length})${is('developer') ? ' · aplica la baja' : ''}</div><div class="list">${retiros.map((x) => { const e = emps.find((y) => y.id === x.employee_id);
     return `<button type="button" class="item" data-ret="${x.id}"><span class="grow"><span class="nm">${esc(e ? fullName(e) : 'Persona')}</span><br><span class="small muted">${e ? esc(areaName(e.area_id)) + ' · ' + esc(groupName(e.group_id)) + ' · ' : ''}último día ${fmtDate(x.ultimo_dia)} · ${esc(x.motivo)} · pidió ${esc(profName(x.solicitado_by))}</span></span><span class="badge b-warn">Pendiente</span></button>`; }).join('')}</div></div>` : ''}
-  ${cambios.length ? `<div class="card pad" style="margin-bottom:12px;border-color:var(--accent)"><div class="eyebrow" style="margin-bottom:6px;color:var(--accent)">Cambios de equipo solicitados (${cambios.length})${is('developer', 'rh_general', 'rh_area') ? ' · acepta o rechaza' : ' · esperando a RH'}</div><div class="list">${cambios.map((x) => { const e = emps.find((y) => y.id === x.employee_id); const de = S.groups.find((g) => g.id === x.de_group), a = S.groups.find((g) => g.id === x.a_group);
+  ${cambios.length ? `<div class="card pad" style="margin-bottom:12px;border-color:var(--accent)"><div class="eyebrow" style="margin-bottom:6px;color:var(--accent)">Cambios de equipo solicitados (${cambios.length})${CFG.puestos ? '' : is('developer', 'rh_general', 'rh_area') ? ' · acepta o rechaza' : ' · esperando a RH'}</div><div class="list">${cambios.map((x) => { const e = emps.find((y) => y.id === x.employee_id); const de = S.groups.find((g) => g.id === x.de_group), a = S.groups.find((g) => g.id === x.a_group);
     return `<div class="item" style="gap:8px;flex-wrap:wrap"><span class="grow" style="min-width:0"><span class="nm">${esc(e ? fullName(e) : 'Persona')}</span><br><span class="small muted">${esc(de ? groupLabel(de) : 'sin equipo')} → <b>${esc(a ? groupLabel(a) : 'otro equipo')}</b> · pidió ${esc(profName(x.solicitado_by))} · ${fmtDateTime(x.solicitado_at)}</span><br><span class="small">“${esc(x.motivo)}”</span></span>
-      ${is('developer', 'rh_general', 'rh_area') ? `<button type="button" class="btn sm" data-cer="${x.id}">Rechazar</button><button type="button" class="btn sm primary" data-cea="${x.id}">Aceptar</button>` : '<span class="badge b-warn">Pendiente</span>'}</div>`; }).join('')}</div></div>` : ''}
+      ${CFG.puestos ? cambioAcc(x) : is('developer', 'rh_general', 'rh_area') ? `<button type="button" class="btn sm" data-cer="${x.id}">Rechazar</button>${is('developer') || can('grupos.editar') ? `<button type="button" class="btn sm primary" data-cea="${x.id}">Aceptar</button>` : '<span class="small muted">Aceptar requiere permiso para mover personal</span>'}` : '<span class="badge b-warn">Pendiente</span>'}</div>`; }).join('')}</div></div>` : ''}
   ${(() => { const sg = emps.filter((e) => ['activo', 'alta_pendiente'].includes(e.status) && !e.group_id); return sg.length ? `<div class="notice n-warn" style="margin-bottom:12px;display:flex;gap:8px;align-items:center;flex-wrap:wrap"><span class="grow"><b>${sg.length} ${sg.length === 1 ? 'persona sin grupo' : 'personas sin grupo'}</b> (no aparecen en ningún pase de lista): ${sg.slice(0, 12).map((e) => `<a href="#" data-sgp="${e.id}">${esc(fullName(e))}</a>`).join(' · ')}${sg.length > 12 ? ' …' : ''}</span><button type="button" class="btn sm" id="p_sg">Ver solo sin grupo</button></div>` : ''; })()}
   <div class="tiles ptiles">
-    ${tile(counts.activo, 'Activos')}${tile(nMkt, 'Marketing', 'color:var(--accent)')}${tile(nCob, 'Cobranza', 'color:var(--ok)')}${tile(nOp, 'Equipos operativos')}${tile(nLid, 'Líderes de equipo')}${tile(nPend, 'Pendientes', nPend ? 'color:var(--warn)' : '')}
+    ${tile(counts.activo, 'Activos')}${tile(nMkt, 'Marketing', 'color:var(--info)')}${tile(nCob, 'Cobranza', 'color:var(--ok)')}${tile(nOp, 'Equipos operativos')}${tile(nLid, 'Líderes de equipo')}${tile(nPend, 'Pendientes', nPend ? 'color:var(--warn)' : '')}
   </div>
   ${areas.length > 1 ? `<div class="small muted" style="margin:-6px 0 12px">Áreas: ${areaSum}. · Equipos: ${nOp} operativos activos${nOpInact ? ` · ${nOpInact} inactivo${nOpInact === 1 ? '' : 's'}` : ''} · ${nSupG} de supervisión · ${nBolsaG} bolsa${nBolsaG === 1 ? '' : 's'}.</div>` : ''}
   <div class="ex-tabs" role="tablist" style="margin-bottom:12px">
@@ -1943,7 +2975,7 @@ async function viewPersonal() {
             <div class="list" style="padding:0 10px 10px">${mem.length ? mem.map(memberRow).join('') : '<div class="empty small">Sin integrantes que coincidan</div>'}</div></details>`;
         }).filter(Boolean).join('');
         if (!shownTeams && (q || PS.status)) return;
-        html += `<div class="eyebrow" style="margin:14px 0 8px;color:${/cobran/i.test(a.name) ? 'var(--ok)' : 'var(--accent)'}">${esc(a.name.toUpperCase())}</div>${shownTeams || '<div class="empty small">Sin equipos operativos</div>'}`;
+        html += `<div class="eyebrow" style="margin:14px 0 8px;color:${/cobran/i.test(a.name) ? 'var(--ok)' : 'var(--info)'}">${esc(a.name.toUpperCase())}</div>${shownTeams || '<div class="empty small">Sin equipos operativos</div>'}`;
       });
       // Equipos operativos inactivos (mismo criterio: tipo agentes, no bolsa)
       const inact = opGroups.filter((g) => !g.active && (!PS.area || g.area_id === PS.area) && (!q || matchG(g) || shownOf(g).length));
@@ -1975,7 +3007,8 @@ async function viewPersonal() {
       const lidPend = opGroups.filter((g) => g.active && g.tl_id && !leadEmp(g) && inArea(g.area_id) && (!q || norm(leadName(g) + ' ' + g.name).includes(q)));
       const eqSinLid = opGroups.filter((g) => g.active && !g.tl_id && inArea(g.area_id) && (!q || norm(g.name).includes(q)));
       const totPend = sinGrupo.length + lidPend.length + eqSinLid.length;
-      if (totPend) {
+      if (is('tl')) { const rs = reclamables.filter((x) => !q || norm(x.nombre + ' ' + (x.puesto || '')).includes(q)); if (rs.length) html += reclamarHtml(rs, miEq); }
+      else if (totPend) {
         const pcat = (lb, n) => `<div class="row" style="padding:8px 2px;border-top:1px solid var(--soft)"><b class="grow">${lb}</b><span class="badge ${n ? 'b-warn' : 'b-mut'}">${n}</span></div>`;
         html += `<div class="eyebrow" style="margin:16px 0 8px;color:var(--warn)">Pendientes (${totPend})</div><div class="card pad">`
           + (PS.status ? `<div class="small muted" style="padding:2px 2px 8px">Con un estatus seleccionado, solo «Empleados sin equipo» se filtra por estatus; los pendientes de grupo (líder/equipo) son estructurales y no dependen del estatus.</div>` : '')
@@ -1987,7 +3020,10 @@ async function viewPersonal() {
           + (eqSinLid.length ? `<div class="list">${eqSinLid.map((g) => `<div class="item" style="box-shadow:none"><span class="grow"><span class="nm">${esc(g.name)}</span><br><span class="small muted">${esc(areaName(g.area_id))}</span></span><span class="badge b-mut">sin líder</span></div>`).join('')}</div>` : '')
           + `</div>`;
       }
+      if (!is('tl') && enBolsa.length) html += `<div class="notice n-info" style="margin-top:10px;display:flex;gap:8px;align-items:center;flex-wrap:wrap"><span class="grow"><b>${enBolsa.length} en Sin equipo</b> · esperan a su líder</span><button type="button" class="btn sm" id="se_ver">Ver y asignar</button></div>`;
       pintar({ status: true }, html);
+      if ($('#se_ver')) $('#se_ver').onclick = () => sinEquipoForm(enBolsa, null, () => viewPersonal());
+      reclamarWire(miEq);
       $$('#ptab .item[data-id]').forEach((b) => b.onclick = () => openEmployee(b.dataset.id, fx));
       return;
     }
@@ -2021,8 +3057,10 @@ async function viewPersonal() {
   if ($('#altaMasLider')) $('#altaMasLider').onclick = () => altaLiderMasivaForm(() => viewPersonal());
   if ($('#repAB')) $('#repAB').onclick = () => reporteAltasBajas();
   $$('[data-cea]').forEach((b) => b.onclick = async () => { b.disabled = true; try { await rpc('cambio_equipo_resolver', { p_id: b.dataset.cea, p_aprobar: true, p_nota: null }); toast('Cambio aceptado · el día del cambio aparecerá como CE en el reporte de asistencia'); await loadCatalogs(); viewPersonal(); } catch (e) { toast(e.message, true); b.disabled = false; } });
+  $$('[data-ceu]').forEach((b) => b.onclick = async () => { b.disabled = true; try { await rpc('cambio_equipo_autorizar', { p_id: b.dataset.ceu }); toast('Autorizado. Lo aplica Administración de Personal'); viewPersonal(); } catch (e) { toast(e.message, true); b.disabled = false; } });
+  if ($('#movEq')) $('#movEq').onclick = () => movimientosEquipo();
   $$('[data-cer]').forEach((b) => b.onclick = () => { const f = [{ k: 'nota', label: 'Motivo del rechazo', type: 'textarea', req: true, full: true }];
-    modal({ title: 'Rechazar cambio de equipo', body: fieldsHtml(f), actions: [{ label: 'Cancelar' }, { label: 'Rechazar', cls: 'danger solid', run: async ({ el }) => { const v = readFields(el, f); await rpc('cambio_equipo_resolver', { p_id: b.dataset.cer, p_aprobar: false, p_nota: v.nota }); toast('Solicitud rechazada'); viewPersonal(); } }] }); });
+    modal({ title: 'Rechazar cambio de equipo', body: fieldsHtml(f), actions: [{ label: 'Cancelar' }, { label: 'Rechazar', cls: 'danger solid', run: async ({ el }) => { const v = readFields(el, f); await (CFG.puestos && is('director') ? rpc('cambio_equipo_rechazar', { p_id: b.dataset.cer, p_nota: v.nota }) : rpc('cambio_equipo_resolver', { p_id: b.dataset.cer, p_aprobar: false, p_nota: v.nota })); toast('Solicitud rechazada'); viewPersonal(); } }] }); });
   if ($('#bandDatos')) $('#bandDatos').onclick = () => bandejaDatos().catch((er) => toast(er.message, true));
   $$('[data-ret]').forEach((b) => b.onclick = () => { const x = retiros.find((y) => y.id === b.dataset.ret); retiroResolver(x, emps.find((y) => y.id === x.employee_id), () => viewPersonal()); });
 }
@@ -2152,8 +3190,8 @@ async function viewExpediente(id) {
   const acts = [];
   if ((is('developer') || (is('rh_general', 'rh_area') && inMyArea && can('altas.aprobar'))) && e.status === 'alta_pendiente') { acts.push(['rechazar', 'Rechazar alta', 'danger']); acts.push(['aceptar', 'Aceptar alta', 'primary']); }
   if (is('developer') || (is('rh_general', 'rh_area') && inMyArea)) acts.push(['editar', 'Editar datos', '']);
-  if ((is('developer') || (is('rh_general', 'rh_area') && inMyArea)) && ['activo', 'alta_pendiente'].includes(e.status)) acts.push(['grupo', 'Cambiar grupo', '']);
-  if (is('supervisor') && inMyArea && ['activo', 'alta_pendiente'].includes(e.status)) acts.push(['cambio_sol', 'Solicitar cambio de equipo', '']);
+  if ((is('developer') || (is('rh_general', 'rh_area') && inMyArea && (e.status !== 'activo' || (!rhNoMueve() && can('grupos.editar'))))) && ['activo', 'alta_pendiente'].includes(e.status)) acts.push(['grupo', 'Cambiar grupo', '']);
+  if ((is('supervisor') || (rhNoMueve() && fac('gestiona'))) && inMyArea && ['activo', 'alta_pendiente'].includes(e.status)) acts.push(['cambio_sol', 'Solicitar cambio de equipo', '']);
   if (is('nomina') && e.status === 'activo') acts.push(['banco', 'Datos bancarios', '']);
   if ((is('developer') || (is('rh_general', 'rh_area') && inMyArea)) && ['activo', 'alta_pendiente'].includes(e.status)) acts.push(['linkdatos', 'Link para sus datos', '']);
   if (!is('developer') && canDocFin(e.area_id) && ['activo', 'baja'].includes(e.status)) acts.push(['finiq', 'Finiquito / liquidación', '']);
@@ -2261,7 +3299,6 @@ const EXP_TABS = {
   async resumen(body, { e, p, g, full, cand, c30, faltan, contrato, cases, docs, archivos, metrics, acts30 }) {
     const pagos = canSeePrivate(e);
     const abiertos = cases.filter((k) => k.status !== 'cerrado').length;
-    const porFirmar = docs.filter((d) => ['emitido', 'con_lider'].includes(d.estado) && !DOC_CONST.includes(d.tipo)).length;
     body.innerHTML = `<div class="ex-grid">
       ${card('Perfil laboral', kvRows([
         ['No. empleado', esc(e.num_empleado || '')], ['Puesto', esc(e.puesto || '')], ['Área', esc(areaName(e.area_id))],
@@ -2282,7 +3319,7 @@ const EXP_TABS = {
         ['CLABE', `<span class="mono">${esc(p.clabe || '')}</span>`], ['Banco', esc(p.banco || '')], ['Beneficiario', esc(p.beneficiario || (p.clabe ? 'El trabajador' : ''))]])) : ''}
       ${card('Últimos 30 días', `<div class="row small" style="gap:6px"><span class="badge b-ok">${c30.asistio} asistencias</span><span class="badge b-bad">${c30.falta} faltas</span><span class="badge b-warn">${c30.retardo} retardos</span>${c30.permiso ? `<span class="badge b-acc">${c30.permiso} permisos</span>` : ''}</div>
         ${metrics.length ? `<div class="small" style="margin-top:10px">${acts30.length} días con actividad capturada</div><div class="scrollx"><table class="tbl sub" style="margin-top:6px"><thead><tr><th>Métrica</th><th>Promedio diario</th><th>Meta</th><th>Días bajo meta</th></tr></thead><tbody>${metrics.map((m) => { const xs = acts30.map((x) => (x.valores || {})[m.key]).filter((x) => x != null); const avg = xs.length ? Math.round(xs.reduce((a, b) => a + b, 0) / xs.length) : null; return `<tr><td>${esc(m.label)}</td><td class="mono" style="color:${avg == null ? 'inherit' : avg >= Number(m.daily_goal) ? 'var(--ok)' : 'var(--bad)'}">${avg ?? '—'}</td><td class="mono">${Number(m.daily_goal)}</td><td class="mono">${xs.filter((x) => x < Number(m.daily_goal)).length}</td></tr>`; }).join('')}</tbody></table></div>` : ''}
-        ${full ? `<div class="row small" style="gap:6px;margin-top:8px">${abiertos ? `<span class="badge b-warn">${abiertos} casos abiertos</span>` : '<span class="badge b-mut">Sin casos abiertos</span>'}${porFirmar ? `<span class="badge b-warn">${porFirmar} documentos por firmar</span>` : ''}</div>` : ''}`)}
+        ${full ? `<div class="row small" style="gap:6px;margin-top:8px">${abiertos ? `<span class="badge b-warn">${abiertos} casos abiertos</span>` : '<span class="badge b-mut">Sin casos abiertos</span>'}</div>` : ''}`)}
       ${full ? card('Expediente digital', `<div class="ex-bar"><span style="width:${Math.round((EXP_DOCS.length - faltan.length) / EXP_DOCS.length * 100)}%"></span></div>
         <div class="small" style="margin:6px 0">${EXP_DOCS.length - faltan.length} de ${EXP_DOCS.length} documentos personales · ${archivos.filter((a) => a.tipo === 'otro').length} archivos adicionales</div>
         ${faltan.length ? `<div class="row" style="gap:4px">${faltan.map(([, l]) => `<span class="badge b-warn">Falta: ${esc(l)}</span>`).join('')}</div>` : '<span class="badge b-ok">Completo</span>'}
@@ -2357,9 +3394,9 @@ const EXP_TABS = {
       return xs.length ? fila(xs[0], label) + (xs.length > 1 ? `<div class="small muted" style="margin:-4px 0 8px 40px">${xs.length - 1} versión(es) anterior(es): ${xs.slice(1).map((a) => `<a href="#" data-ver="${a.id}">${fmtDate(a.created_at)}</a>`).join(', ')}</div>` : '') + (edit ? `<div style="margin:-4px 0 8px 40px"><button type="button" class="btn sm ghost" data-subir="${t}">Reemplazar</button></div>` : '')
         : `<div class="ex-file"><span class="ex-ic">○</span><span class="grow"><b>${esc(label)}</b><br><span class="small" style="color:var(--warn)">Falta</span></span>${edit ? `<button type="button" class="btn sm primary" data-subir="${t}">Subir</button>` : ''}</div>`;
     }).join(''), `<span class="badge ${EXP_DOCS.every(([t]) => ult(t).length) ? 'b-ok' : 'b-warn'}" style="margin-left:auto">${EXP_DOCS.filter(([t]) => ult(t).length).length}/${EXP_DOCS.length}</span>`)
-      + card('Contratación', contr.map(([t, d]) => `<div class="ex-file"><span class="ex-ic${d && d.estado === 'firmado' ? ' ok' : ''}">${d && d.estado === 'firmado' ? '✓' : '○'}</span><span class="grow"><b>${esc(DOC_TIPOS[t].label)}</b><br><span class="small muted">${d ? esc(docFolio(d)) + ' · ' + fmtDate(d.fecha) : 'No generado'}</span></span>
+      + card('Contratación', contr.map(([t, d]) => `<div class="ex-file"><span class="ex-ic${d ? ' ok' : ''}">${d ? '✓' : '○'}</span><span class="grow"><b>${esc(DOC_TIPOS[t].label)}</b><br><span class="small muted">${d ? esc(docFolio(d)) + ' · ' + fmtDate(d.fecha) : 'No generado'}</span></span>
           ${d ? docBadge(d.estado) : ''}${d && d.firmado_path ? `<button type="button" class="btn sm" data-verdoc="${esc(d.firmado_path)}">Ver firmado</button>` : ''}${d ? `<button type="button" class="btn sm ghost" data-opendoc="${d.id}">Abrir</button>` : ''}</div>`).join(''))
-      + (['activo', 'alta_pendiente'].includes(e.status) ? card('Firma de contrato',
+      + (['activo', 'alta_pendiente'].includes(e.status) ? card('Contrato y firma electrónica (opcional)',
           `<div class="small muted">${contr.some(([, d]) => d)
             ? 'Genera el enlace para que la persona firme desde su teléfono y valida su identidad.'
             : 'Genera el contrato, el reglamento y el acuerdo de confidencialidad, y crea el enlace de firma en un solo paso.'}</div>`,
@@ -2394,7 +3431,7 @@ const EXP_TABS = {
   },
 
   async historial(body, { e }) {
-    const hs = await rpc('empleado_historial', { p_emp: e.id });
+    const [hs, eq] = await Promise.all([rpc('empleado_historial', { p_emp: e.id }), rpc('equipo_historial', { p_emp: e.id }).catch(() => null)]);
     const ST = (s) => (STATUS[s] || [s])[0];
     const desc = (h) => {
       const b = h.before || {}, a = h.after || {}, out = [];
@@ -2419,7 +3456,7 @@ const EXP_TABS = {
       return out;
     };
     const items = hs.map((h) => ({ h, d: desc(h) })).filter((x) => x.d.length);
-    body.innerHTML = (myViews().some(([k]) => k === 'bitacora') ? `<div class="row" style="justify-content:flex-end;margin-bottom:8px"><button class="btn sm" id="ex_bit">Ver todo en la Bitácora</button></div>` : '') + card(`Historial de movimientos (${items.length})`, items.length ? `<div class="ex-tl">${items.map(({ h, d }) => `<div class="ex-ev"><div class="small muted">${fmtDateTime(h.at)} · ${esc(h.user_name || 'Sistema')}${h.user_role ? ' (' + esc(ROLES[h.user_role] || h.user_role) + ')' : ''}</div>${d.map((x) => `<div>${esc(x)}</div>`).join('')}</div>`).join('')}</div>` : '<span class="small muted">Sin movimientos registrados.</span>');
+    body.innerHTML = (myViews().some(([k]) => k === 'bitacora') ? `<div class="row" style="justify-content:flex-end;margin-bottom:8px"><button class="btn sm" id="ex_bit">Ver todo en la Bitácora</button></div>` : '') + (eq ? card(`Equipos (${eq.length})`, `<div class="scrollx"><table class="tbl"><thead><tr><th>Equipo</th><th>Líder al llegar</th><th>Desde</th><th>Hasta</th><th>Motivo</th><th>Registró</th></tr></thead><tbody>${eq.map((x) => `<tr><td><b>${esc(x.equipo)}</b></td><td>${esc(x.lider || 'Sin líder')}</td><td>${x.desde ? fmtDate(x.desde) : 'Sin fecha'}</td><td>${x.hasta ? fmtDate(x.hasta) : '<span class="badge b-ok">Actual</span>'}</td><td>${esc(x.motivo || 'Sin motivo registrado')}</td><td>${esc(x.autor || 'Sin registro')}</td></tr>`).join('')}</tbody></table></div>`) : '') + card(`Historial de movimientos (${items.length})`, items.length ? `<div class="ex-tl">${items.map(({ h, d }) => `<div class="ex-ev"><div class="small muted">${fmtDateTime(h.at)} · ${esc(h.user_name || 'Sistema')}${h.user_role ? ' (' + esc(ROLES[h.user_role] || h.user_role) + ')' : ''}</div>${d.map((x) => `<div>${esc(x)}</div>`).join('')}</div>`).join('')}</div>` : '<span class="small muted">Sin movimientos registrados.</span>');
     if ($('#ex_bit', body)) $('#ex_bit', body).onclick = () => bitacoraDe(e.id);
   }
 };
@@ -2445,24 +3482,14 @@ async function aceptarAlta(e) {
     { k: 'fecha_ingreso', label: 'Fecha de ingreso', type: 'date', req: true, val: e.fecha_ingreso || todayMX() },
     { k: 'group_id', label: 'Grupo', type: 'select', val: e.group_id || '', options: [['', 'Sin grupo'], ...S.groups.filter((g) => g.area_id === e.area_id && g.active).map((g) => [g.id, g.name])] }
   ];
-  const DOCL = { contrato: 'contrato', reglamento: 'reglamento', confidencialidad: 'acuerdo de confidencialidad' };
-  const sinFirma = (await db('documents').select('tipo,estado').eq('employee_id', e.id).in('tipo', Object.keys(DOCL)).get().catch(() => []))
-    .filter((d) => !['firmado', 'anulado'].includes(d.estado)).map((d) => DOCL[d.tipo]);
-  const avisoDocs = !sinFirma.length ? '' : dev ? `<div class="notice n-warn"><b>Documentos sin firmar:</b> ${esc(sinFirma.join(', '))}. Puedes usar <b>"Aceptar sin documentos"</b>; quedan pendientes y se suben firmados después desde su expediente.</div>`
-    : `<div class="notice n-warn"><b>Documentos sin firmar:</b> ${esc(sinFirma.join(', '))}. Súbelos firmados desde su expediente (pestaña Documentos) para poder aceptar el alta. Si es urgente, Daniel puede aceptarla sin documentos.</div>`;
   return new Promise((resolve) => modal({
     title: 'Aceptar alta · ' + fullName(e), onClose: () => resolve(),
-    body: avisoDatos + avisoDocs + `<div class="notice n-info">Al aceptar, ${esc(fullName(e))} queda activo y aparece en el pase de lista de su grupo.</div><div class="notice n-warn">Esta persona es <b>NUEVO INGRESO</b>. Registra su fecha de ingreso desde el <b>PRIMER DÍA DE CAPACITACIÓN</b>; ese día aparecerá como <b>NI</b> en el reporte de asistencia. No puede ser posterior a su primer pase de lista.</div>` + fieldsHtml(fields),
+    body: avisoDatos + `<div class="notice n-info">Al aceptar, ${esc(fullName(e))} queda activo y aparece en el pase de lista de su grupo.</div><div class="notice n-warn">Esta persona es <b>NUEVO INGRESO</b>. Registra su fecha de ingreso desde el <b>PRIMER DÍA DE CAPACITACIÓN</b>; ese día aparecerá como <b>NI</b> en el reporte de asistencia. No puede ser posterior a su primer pase de lista.</div>` + fieldsHtml(fields),
     actions: [{ label: 'Cancelar' },
-      ...(sinFirma.length && dev ? [{ label: 'Aceptar sin documentos', run: async ({ el }) => {
-        const v = readFields(el, fields);
-        await chkIngresoPrevio(e.id, v.fecha_ingreso);
-        await rpc('alta_sin_documentos', { p_emp: e.id, p_num: v.num_empleado, p_fecha: v.fecha_ingreso, p_grupo: v.group_id || null });
-        toast('Alta aceptada · documentos pendientes de firma'); viewPersonal();
-      } }] : []),
       { label: 'Aceptar alta', cls: 'primary', run: async ({ el }) => {
       const v = readFields(el, fields);
       await chkIngresoPrevio(e.id, v.fecha_ingreso);
+      // Los documentos solo se emiten: no se piden copias firmadas para aceptar el alta
       await mustUpdate(db('employees').eq('id', e.id).update({ status: 'activo', num_empleado: v.num_empleado, fecha_ingreso: v.fecha_ingreso, group_id: v.group_id }));
       toast('Alta aceptada'); viewPersonal();
     } }]
@@ -2483,7 +3510,7 @@ async function altaForm() {
   const priv = PRIV_FIELDS;
   const m = modal({
     title: is('developer') ? 'Nuevo ingreso' : 'Solicitar alta', wide: true,
-    body: `<div class="notice n-info">${is('developer') ? 'Puedes registrar la solicitud o darla de alta directo.' : (can('altas.aprobar') ? 'La solicitud queda en Altas pendientes; ahí la aceptas cuando tenga sus datos y documentos firmados.' : 'La solicitud llega a Daniel para aceptar el alta y generar la documentación.')} Se revisa si la persona ya trabajó aquí.</div>
+    body: `<div class="notice n-info">${is('developer') ? 'Puedes registrar la solicitud o darla de alta directo.' : (can('altas.aprobar') ? 'La solicitud queda en Altas pendientes; ahí la aceptas cuando tenga sus datos.' : 'La solicitud llega a Daniel para aceptar el alta y generar la documentación.')} Se revisa si la persona ya trabajó aquí.</div>
       ${fieldsHtml(base)}<div class="eyebrow">Datos sensibles</div>${fieldsHtml(priv)}<div id="rehire"></div>`,
     actions: [{ label: 'Cancelar' },
       ...(is('developer') ? [{ label: 'Dar de alta directo', run: (ctx) => submit(ctx, true) }] : []),
@@ -2595,7 +3622,24 @@ function bancoForm(e, p) {
   cl.addEventListener('input', paint); paint();
 }
 
+// Cambio directo de equipo: queda en su historial con el motivo. Si la base aún no tiene la función, se guarda como antes.
+const MOTIVO_EQ = { k: 'motivo', label: 'Motivo del cambio', req: true, full: true, hint: 'Queda en su historial de equipos.' };
+// Modelo por puesto (CFG.puestos): RH no mueve directamente; se solicita, se autoriza y se aplica. La base lo exige igual.
+const fac = (k) => !!(S.fac && S.fac[k]);
+const rhNoMueve = () => !!CFG.puestos && is('rh_general', 'rh_area');
+const RH_NO_MUEVE = 'RH no mueve personas directamente: se solicita, lo autoriza Dirección o Coordinación y lo aplica Administración de Personal';
+async function moverEquipo(ids, g, motivo, area) {
+  try { return await rpc('equipo_mover', { p_emps: ids, p_group: g || null, p_motivo: motivo }); }
+  catch (e) { if (e.status !== 404) throw e; }
+  return (await mustUpdate(db('employees').in('id', ids).update({ ...(area ? { area_id: area } : {}), group_id: g || null }), 'el equipo')).length;
+}
+function pedirMotivoEq(title, html, run, cancel) {
+  if (rhNoMueve()) { toast(RH_NO_MUEVE, true); return cancel && cancel(); }
+  modal({ title, body: `<div>${html}</div>${fieldsHtml([MOTIVO_EQ])}`, onClose: cancel, actions: [{ label: 'Cancelar' }, { label: 'Mover', cls: 'primary', run: async ({ el }) => { await run(readFields(el, [MOTIVO_EQ]).motivo); } }] });
+}
 function moveGroup(e, done) {
+  if (rhNoMueve() && e.status === 'activo') return toast(RH_NO_MUEVE, true);
+  if (is('rh_general', 'rh_area') && e.status === 'activo' && !can('grupos.editar')) return toast('Tu cuenta no tiene permiso para mover personas de equipo', true);
   // Daniel también puede pasar a la persona a un grupo de otra área (Cobranza ↔ Marketing): cambia su área y su grupo juntos
   const otras = is('developer');
   const lbl = (g) => g.name + (g.tl_id ? ' — ' + profName(g.tl_id) : '');
@@ -2603,16 +3647,17 @@ function moveGroup(e, done) {
   const gs = S.groups.filter((g) => g.active && (g.area_id === e.area_id || (otras && !blocked.has(g.area_id) && (S.areas.find((a) => a.id === g.area_id) || {}).active)));
   const opts = [['', 'Sin grupo'], ...gs.filter((g) => g.area_id === e.area_id).map((g) => [g.id, (otras ? areaName(g.area_id) + ' · ' : '') + lbl(g)]),
     ...gs.filter((g) => g.area_id !== e.area_id).sort((a, b) => areaName(a.area_id).localeCompare(areaName(b.area_id)) || a.name.localeCompare(b.name)).map((g) => [g.id, areaName(g.area_id) + ' · ' + lbl(g)])];
-  const f = [{ k: 'group_id', label: 'Grupo / líder', type: 'select', options: opts, val: e.group_id || '', full: true }];
+  const f = [{ k: 'group_id', label: 'Grupo / líder', type: 'select', options: opts, val: e.group_id || '', full: true }, MOTIVO_EQ];
   modal({
     title: 'Cambiar grupo · ' + fullName(e), body: fieldsHtml(f) + `<div class="small muted">${otras ? `Está en <b>${esc(areaName(e.area_id))}</b>. Si eliges un grupo de otra área, también se cambia su área.` : 'Solo grupos de la misma área.'}</div>`,
     actions: [{ label: 'Cancelar' }, { label: 'Guardar', cls: 'primary', run: async ({ el }) => {
       const v = readFields(el, f); const g = S.groups.find((x) => x.id === v.group_id);
+      if ((v.group_id || null) === (e.group_id || null)) throw new Error('Ya está en ese grupo.');
       if (g && g.area_id !== e.area_id) {
         if (!(await confirmBox('Cambiar de área', `<b>${esc(fullName(e))}</b> pasa de <b>${esc(areaName(e.area_id))}</b> a <b>${esc(areaName(g.area_id))}</b>, en el grupo <b>${esc(lbl(g))}</b>. Su historial se conserva; desde hoy aparece en el pase de lista de ese grupo.`, { okLabel: 'Cambiar' }))) return false;
-        await mustUpdate(db('employees').eq('id', e.id).update({ area_id: g.area_id, group_id: g.id })); toast('Cambió a ' + areaName(g.area_id)); (done || viewPersonal)(); return;
+        await moverEquipo([e.id], g.id, v.motivo, g.area_id); toast('Cambió a ' + areaName(g.area_id)); (done || viewPersonal)(); return;
       }
-      await mustUpdate(db('employees').eq('id', e.id).update({ group_id: v.group_id || null })); toast('Grupo actualizado'); (done || viewPersonal)();
+      await moverEquipo([e.id], v.group_id, v.motivo); toast('Grupo actualizado'); (done || viewPersonal)();
     } }]
   });
 }
@@ -2645,11 +3690,16 @@ async function reactivarForm(e, done) {
       toast(fullName(e) + ' reactivado'); (done || viewPersonal)();
     } }] });
 }
-function bajaForm(e, p) {
+// La persona dada de baja tenía usuario: se propone cerrar su cuenta y dejar relevo. No es automático; si se omite queda en Pendientes.
+function cuentaTrasBaja(e) {
+  const p = is('developer') && e.user_id && e.user_id !== S.me.id && S.profiles.find((x) => x.id === e.user_id && x.active);
+  if (p) setTimeout(() => bajaUsuario(p, () => { if (S.view === 'usuarios') viewUsuarios(); }, `${fullName(e)} ya está de baja como colaborador, pero su cuenta sigue activa. Ciérrala ahora o hazlo después desde Usuarios.`), 0);
+}
+function bajaForm(e, p, ini = {}) {
   const f = [
-    { k: 'fecha_baja', label: 'Fecha de baja', type: 'date', req: true, val: todayMX() },
+    { k: 'fecha_baja', label: 'Fecha de baja', type: 'date', req: true, val: ini.fecha || todayMX() },
     { k: 'recontratable', label: '¿Recontratable?', type: 'select', req: true, options: [['', 'Elegir…'], ['true', 'Sí'], ['false', 'No']] },
-    { k: 'motivo_baja', label: 'Motivo (objetivo, con evidencia)', type: 'textarea', req: true, full: true, val: p && p.motivo_baja || '', hint: 'Uso interno. Ej. "Renuncia voluntaria" o "4 faltas sin justificar en 30 días; evidencia en expediente".' }
+    { k: 'motivo_baja', label: 'Motivo (objetivo, con evidencia)', type: 'textarea', req: true, full: true, val: ini.motivo || p && p.motivo_baja || '', hint: 'Uso interno. Ej. "Renuncia voluntaria" o "4 faltas sin justificar en 30 días; evidencia en expediente".' }
   ];
   modal({
     title: 'Dar de baja · ' + fullName(e), body: fieldsHtml(f),
@@ -2657,7 +3707,7 @@ function bajaForm(e, p) {
       const v = readFields(el, f);
       await db('employee_private').insert([{ employee_id: e.id, motivo_baja: v.motivo_baja, recontratable: v.recontratable === 'true' }], { onConflict: 'employee_id' });
       await mustUpdate(db('employees').eq('id', e.id).update({ status: 'baja', fecha_baja: v.fecha_baja }));
-      toast('Baja registrada'); viewPersonal();
+      toast('Baja registrada'); (ini.done || viewPersonal)(); cuentaTrasBaja(e);
     } }]
   });
 }
@@ -2848,7 +3898,7 @@ async function viewAsistencia() {
     try { await rpc('review_day', { p_group: b.dataset.rev, p_fecha: AS.fecha, p_reviewed: b.dataset.on === '1' }); viewAsistencia(); }
     catch (e) { toast(e.message, true); b.disabled = false; }
   });
-  $$('[data-goto]').forEach((b) => b.onclick = () => { LS.group = b.dataset.goto; LS.fecha = AS.fecha; location.hash = '#/lista'; });
+  $$('[data-goto]').forEach((b) => b.onclick = () => { Object.assign(TG, { ref: AS.fecha, area: '', sup: '', grupo: b.dataset.goto }); location.hash = '#/tablero'; });
   $('#as_rep').onclick = imprimirAsistencia;
   bindAsTabs();
 }
@@ -2889,8 +3939,8 @@ function repClasif(m, t, vac, jrs) {
   if (m && m.aviso) det.push('Aviso: ' + AVISO[m.aviso]);
   return { k, f, det: [...new Set(det)].join(' · '), code: ldCelda(m, t, vac, jrs).code };
 }
-const repSum = () => ({ debe: 0, asistencia: 0, retardo: 0, falta: 0, descanso: 0, vacaciones: 0, medio: 0, inactividad: 0, sin: 0, permiso: 0, salida: 0 });
-const repAdd = (s, c) => { s.debe++; s[c.k]++; if (c.f.permiso) s.permiso++; if (c.f.salida) s.salida++; };
+const repSum = () => ({ debe: 0, asistencia: 0, retardo: 0, falta: 0, descanso: 0, vacaciones: 0, medio: 0, inactividad: 0, sin: 0, permiso: 0, salida: 0, trab: 0, comp: 0, rev: 0, sinact: 0 });
+const repAdd = (s, c) => { s.debe++; const p = ptsCodigo(c.code); Object.keys(p).forEach((k) => { s[k] += p[k]; }); s[c.k]++; if (c.f.permiso) s.permiso++; if (c.f.salida) s.salida++; };
 // % de asistencia: presentes (asistencia + retardo + inactividad) entre quienes debían trabajar (sin descanso ni vacaciones)
 const repPct = (s) => { const base = s.debe - s.descanso - s.vacaciones; return base > 0 ? Math.round((s.asistencia + s.retardo + s.inactividad) / base * 1000) / 10 : null; };
 
@@ -2936,8 +3986,9 @@ const repGenerado = () => 'Generado ' + fmtDateTime(new Date().toISOString()) + 
 const repHead = (hs) => hs.map((h) => ({ v: h, s: XS.head }));
 const repNum = (n) => ({ v: n || 0, s: XS.int });
 const repPctC = (s) => { const p = repPct(s); return p == null ? { v: '—', s: XS.text } : { v: p, s: XS.dec }; };
-const REP_COLS = ['Debe ser', 'Presentes', 'Asistencia', 'Retardo', 'Faltas', 'Descanso', 'Vacaciones', 'Medio día C4/Ab4', 'Inactividad', 'Sin registro', 'Permisos', 'Salidas anticipadas', '% asistencia'];
-const repFila = (s) => [repNum(s.debe), { v: s.asistencia + s.retardo + s.inactividad, s: XS.int }, repNum(s.asistencia), repNum(s.retardo), repNum(s.falta), repNum(s.descanso), repNum(s.vacaciones), repNum(s.medio), repNum(s.inactividad), repNum(s.sin), repNum(s.permiso), repNum(s.salida), repPctC(s)];
+const REP_PTS = ['Puntos obtenidos', 'Días computables', 'Registros REV', 'Sin actividad programada'];
+const REP_COLS = ['Debe ser', 'Presentes', 'Asistencia', 'Retardo', 'Faltas', 'Descanso', 'Vacaciones', 'Medio día C4/Ab4', 'Inactividad', 'Sin registro', 'Permisos', 'Salidas anticipadas', '% asistencia', ...REP_PTS];
+const repFila = (s) => [repNum(s.debe), { v: s.asistencia + s.retardo + s.inactividad, s: XS.int }, repNum(s.asistencia), repNum(s.retardo), repNum(s.falta), repNum(s.descanso), repNum(s.vacaciones), repNum(s.medio), repNum(s.inactividad), repNum(s.sin), repNum(s.permiso), repNum(s.salida), repPctC(s), { v: s.trab, s: ldNum(s.trab) }, repNum(s.comp), repNum(s.rev), repNum(s.sinact)];
 
 // Títulos combinados a todo lo ancho (al imprimir no se cortan) y pie de página
 const repImprimir = (sh) => ({ ...sh, merges: [...(sh.merges || []), ...[1, 2].filter((r) => sh.rows[r - 1] && sh.rows[r - 1].length === 1).map((r) => `A${r}:${colL(sh.cols.length - 1)}${r}`)], footer: sh.footer || ldPie() });
@@ -2986,7 +4037,7 @@ function repHojasDia(D, fecha) {
     .forEach((x) => nov.push([{ v: areaName(x.aid), s: XS.text }, { v: gName(x.gid), s: XS.text }, { v: fullName(x.e), s: XS.text }, { v: x.e.puesto || '', s: XS.text }, { v: REP_K[x.c.k], s: ['falta', 'sin'].includes(x.c.k) ? XS.warn : XS.text }, { v: x.c.det, s: XS.wrap }]));
 
   return [
-    { name: 'RESUMEN', freeze: [0, 3], cols: [16, 22, 24, 9, 10, 10, 9, 8, 9, 10, 11, 10, 11, 9, 11, 11], rows: res },
+    { name: 'RESUMEN', freeze: [0, 3], cols: [16, 22, 24, 9, 10, 10, 9, 8, 9, 10, 11, 10, 11, 9, 11, 11, 10, 12, 10, 12], rows: res },
     { name: 'POR EQUIPO', cols: [5, 34, 9, 24, 13, 18, 60], rows: det },
     { name: 'NOVEDADES', freeze: [0, 3], cols: [16, 22, 34, 22, 16, 60], rows: nov }
   ].map(repImprimir);
@@ -3021,7 +4072,7 @@ function repHojasPeriodo(D, days) {
 
   const ps = Object.values(per).sort((a, b) => (areaName(a.aid) + gName(a.gid)).localeCompare(areaName(b.aid) + gName(b.gid), 'es') || sortName(a.e, b.e));
   // En "por persona", los días sin pase de lista de nadie no cuentan
-  const pp = [[{ v: titulo, s: XS.title }], [{ v: 'Totales por persona (días con pase de lista)', s: XS.sub }], repHead(['Área', 'Equipo', 'Nombre', 'No.', 'Puesto', 'Días', 'Presentes', 'Asistencia', 'Retardo', 'Faltas', 'Descanso', 'Vacaciones', 'Medio día C4/Ab4', 'Inactividad', 'Sin registro', 'Permisos', 'Salidas anticipadas', '% asistencia'])];
+  const pp = [[{ v: titulo, s: XS.title }], [{ v: 'Totales por persona (días con pase de lista)', s: XS.sub }], repHead(['Área', 'Equipo', 'Nombre', 'No.', 'Puesto', 'Días', 'Presentes', 'Asistencia', 'Retardo', 'Faltas', 'Descanso', 'Vacaciones', 'Medio día C4/Ab4', 'Inactividad', 'Sin registro', 'Permisos', 'Salidas anticipadas', '% asistencia', ...REP_PTS])];
   ps.forEach((P) => {
     const f = repFila(P.s);
     pp.push([{ v: areaName(P.aid), s: XS.text }, { v: gName(P.gid), s: XS.text }, { v: fullName(P.e), s: XS.text }, { v: P.e.num_empleado || '', s: XS.text }, { v: P.e.puesto || '', s: XS.text }, ...f.slice(0, 4), P.s.falta >= 3 ? { v: P.s.falta, s: XS.warn } : f[4], ...f.slice(5)]);
@@ -3032,8 +4083,8 @@ function repHojasPeriodo(D, days) {
   ps.forEach((P) => grid.push([{ v: areaName(P.aid), s: XS.text }, { v: gName(P.gid), s: XS.text }, { v: fullName(P.e), s: XS.text }, ...days.map((d) => { const fi = P.e.fecha_ingreso, fb = P.e.fecha_baja; const v = P.cod[d] || (fb && d === fb ? 'BAJA' : (fb && d > fb) || (fi && d < fi) ? '—' : fi === d ? 'NI' : ''); return { v, s: ldStyle(v) }; })]));
 
   return [
-    { name: 'RESUMEN POR DÍA', freeze: [0, 3], cols: [12, 14, 16, 9, 10, 10, 9, 8, 9, 10, 11, 10, 11, 9, 11, 11], rows: res },
-    { name: 'POR PERSONA', freeze: [3, 3], cols: [16, 20, 34, 9, 22, 7, 10, 10, 9, 8, 9, 10, 11, 10, 11, 9, 11, 11], rows: pp },
+    { name: 'RESUMEN POR DÍA', freeze: [0, 3], cols: [12, 14, 16, 9, 10, 10, 9, 8, 9, 10, 11, 10, 11, 9, 11, 11, 10, 12, 10, 12], rows: res },
+    { name: 'POR PERSONA', freeze: [3, 3], cols: [16, 20, 34, 9, 22, 7, 10, 10, 9, 8, 9, 10, 11, 10, 11, 9, 11, 11, 10, 12, 10, 12], rows: pp },
     { name: 'DÍA POR DÍA', freeze: [3, 3], cols: [16, 20, 34, ...days.map(() => 11)], rows: grid }
   ].map(repImprimir);
 }
@@ -3056,7 +4107,16 @@ function ldMarca(e, d, code, x) {
 }
 const ldStyle = (code) => !code || code === '—' || code === 'OE' ? XS.code : /REV/.test(code) ? XS.codeRev : /\b(NI|BAJA)\b/.test(code) ? XS.codeV : /^(F|C8|Ab8)/.test(code) ? XS.codeF
   : /^(D|V)$/.test(code) ? (code === 'V' ? XS.codeV : XS.codeD) : / \/ |^(C4|Ab4|P|I)$/.test(code) ? XS.codeR : XS.code;
-const ldSum = () => ({ trab: 0, asist: 0, retardo: 0, salida: 0, falta: 0, c8: 0, descanso: 0, vacaciones: 0, permiso: 0, medio: 0, inactividad: 0, sin: 0, revisar: 0 });
+// Puntos de un código, la misma regla en todos los reportes. NI y CE son informativos; REV vale 0 hasta corregirse;
+// D, V y — no computan. Cada día cae en un solo grupo: computable, REV o sin actividad programada.
+function ptsCodigo(code) {
+  const p = String(code || '').split(' / ').filter((x) => x && x !== 'NI' && x !== 'CE'), b = p[0], r = { trab: 0, comp: 0, rev: 0, sinact: 0 };
+  if (p.includes('REV')) r.rev = 1;
+  else if (['D', 'V', '—'].includes(b)) r.sinact = 1;
+  else if (b && b !== 'OE' && b !== 'BAJA') { r.comp = 1; r.trab = b === 'A' ? 1 : b === 'C4' || b === 'Ab4' ? 0.5 : 0; }
+  return r;
+}
+const ldSum = () => ({ trab: 0, comp: 0, sinact: 0, asist: 0, retardo: 0, salida: 0, falta: 0, c8: 0, descanso: 0, vacaciones: 0, permiso: 0, medio: 0, inactividad: 0, sin: 0, revisar: 0 });
 // Código de un día: mañana (manda), cierre, vacaciones aprobadas y registros de jornada no anulados
 function ldCelda(m, t, vac, jrs) {
   const obs = [], suf = [], n = ldSum();
@@ -3087,11 +4147,12 @@ function ldCelda(m, t, vac, jrs) {
     if ((jrs || []).some((x) => x.tipo === 'otra')) suf.push('OI');
   } else if ((jrs || []).length && base !== 'V') { n.revisar = 1; if (!suf.includes('REV')) suf.push('REV'); obs.push('Tiene registros de jornada en un día sin asistencia: confirmar'); }
   if (!base) n.sin = 1;
-  n.trab = base === 'A' ? 1 : base === 'C4' || base === 'Ab4' ? 0.5 : 0;
   if (m) nota(m, 'Mañana'); if (t) nota(t, 'Cierre');
   if (m && m.aviso) obs.push('Aviso: ' + AVISO[m.aviso]);
   (jrs || []).forEach((x) => obs.push(jrResumen(x) + (x.estado === 'pendiente_regreso' ? ' · pendiente de regreso' : x.estado === 'abierta' ? ' · abierta' : '')));
-  return { code: [base, ...[...new Set(suf)]].filter(Boolean).join(' / '), obs: obs.join(' · '), n };
+  const code = [base, ...[...new Set(suf)]].filter(Boolean).join(' / '), pt = ptsCodigo(code);
+  Object.assign(n, { trab: pt.trab, comp: pt.comp, sinact: pt.sinact });
+  return { code, obs: obs.join(' · '), n };
 }
 
 async function ldDatos(from, to) {
@@ -3131,11 +4192,12 @@ function ldDia(D, e, g, d, hoy) {
   const x = (D.rec[e.id] || {})[d]; const a = x && (x.m || x.t);
   if (a && a.group_id && a.group_id !== g.id) { const og = S.groups.find((y) => y.id === a.group_id); return { code: 'OE', obs: 'Registrado en ' + (og ? areaName(og.area_id) + ' · ' + groupLabel(og) : 'otro equipo'), n: ldSum() }; }
   if (!a && e.fecha_baja === d) return { code: 'BAJA', obs: 'Fecha de baja', n: ldSum() };
-  if (!a && !ldLabora(e, d)) return { code: '—', obs: e.fecha_ingreso > d ? 'Aún no ingresaba' : 'Ya estaba de baja', n: ldSum() };
+  if (!a && !ldLabora(e, d)) return { code: '—', obs: e.fecha_ingreso > d ? 'Aún no ingresaba' : 'Ya estaba de baja', n: { ...ldSum(), sinact: e.group_id === g.id ? 1 : 0 } };
   const c = ldCelda(x && x.m, x && x.t, D.vac[e.id] && D.vac[e.id].has(d), (D.jrs[e.id] || {})[d]);
   // Sin registro solo cuenta si el equipo sí pasó lista ese día
   if (!c.code && !D.pase.has(g.id + '|' + d)) c.n.sin = 0;
   if (!c.code && e.group_id !== g.id) c.n.sin = 0;
+  if (!a && e.group_id !== g.id) c.n.sinact = 0;   // un día sin pase se cuenta solo en su equipo actual
   const mk = ldMarca(e, d, c.code, x);
   if (mk !== c.code) { if (!c.code) c.n.sin = 0; c.obs = [mk.includes('NI') ? 'Nuevo ingreso' : 'Baja', c.obs].filter(Boolean).join(' · '); c.code = mk; }
   return c;
@@ -3149,7 +4211,7 @@ function ldHojaNombre(g, usados) {
 }
 const ldDow = (d) => ['dom', 'lun', 'mar', 'mié', 'jue', 'vie', 'sáb'][new Date(d + 'T12:00:00Z').getUTCDay()];
 const ldDiaCol = (d) => `${ldDow(d)} ${d.slice(8)}/${d.slice(5, 7)}`;
-const LD_TOT = [['asist', 'Asistencias'], ['retardo', 'Retardos'], ['salida', 'Salidas antic.'], ['falta', 'Faltas'], ['c8', 'De ellas C8 (justif.)'], ['descanso', 'Descansos'], ['vacaciones', 'Vacaciones'], ['permiso', 'Permisos'], ['medio', 'Medio día C4/Ab4'], ['inactividad', 'Inactividad'], ['sin', 'Sin registro'], ['revisar', 'Revisar'], ['trab', 'Días trabajados']];
+const LD_TOT = [['asist', 'Asistencias'], ['retardo', 'Retardos'], ['salida', 'Salidas antic.'], ['falta', 'Faltas'], ['c8', 'De ellas C8 (justif.)'], ['descanso', 'Descansos'], ['vacaciones', 'Vacaciones'], ['permiso', 'Permisos'], ['medio', 'Medio día C4/Ab4'], ['inactividad', 'Inactividad'], ['sin', 'Sin registro'], ['revisar', 'Registros REV'], ['sinact', 'Sin actividad programada'], ['comp', 'Días computables'], ['trab', 'Puntos obtenidos']];
 const ldNum = (v) => (Number.isInteger(v) ? XS.int : XS.dec);   // medio día deja .5
 const ldAdd = (s, n) => Object.keys(s).forEach((k) => { s[k] += n[k] || 0; });
 const ldLeyenda = (rows) => { rows.push([], [{ v: 'CLAVES', s: XS.bold }]); LD_CLAVES.forEach(([k, v]) => rows.push([null, { v: k, s: XS.code }, { v, s: XS.base }])); };
@@ -3223,7 +4285,7 @@ function ldResumenHoja(resumen, titulo, sub) {
   const rows = [[{ v: ldEmpresa(), s: XS.title }], [{ v: titulo, s: XS.title }], [{ v: sub, s: XS.bold }], []];
   rows.push(['Departamento', 'Equipo', 'Líder', 'Agentes', ...LD_TOT.map(([, l]) => l)].map((h) => ({ v: h, s: XS.head })));
   resumen.forEach((x) => rows.push([{ v: areaName(x.g.area_id), s: XS.text }, { v: groupLabel(x.g), s: XS.text }, { v: ldLider(x.g), s: XS.text }, { v: x.n, s: XS.int }, ...LD_TOT.map(([k]) => ({ v: x.tot[k], s: ldNum(x.tot[k]) }))]));
-  rows.push([], [{ v: 'Cada día de cada persona se cuenta una sola vez, en el equipo donde quedó registrado. “Sin registro” solo se cuenta en días en que el equipo sí pasó lista y nunca se cuenta como falta. Faltas = Falta, C8 y Ab8 de la mañana (misma regla que la pre-nómina).', s: XS.sub }]);
+  rows.push([], [{ v: 'Cada día de cada persona se cuenta una sola vez, en el equipo donde quedó registrado. “Sin registro” solo se cuenta en días en que el equipo sí pasó lista y nunca se cuenta como falta. Faltas = Falta, C8 y Ab8 de la mañana (misma regla que la pre-nómina). Puntos obtenidos: A = 1 (con o sin incidencia), C4 / Ab4 = 0.5, faltas = 0. Descansos, vacaciones y días antes del ingreso no computan.', s: XS.sub }]);
   return { name: 'RESUMEN', cols: [16, 22, 26, 9, ...LD_TOT.map(() => 11)], rows, merges: ldMerge(4 + LD_TOT.length), freeze: [0, 5], printRows: [5, 5], autoFilter: `A5:${colL(3 + LD_TOT.length)}${4 + resumen.length + 1}`, footer: ldPie() };
 }
 
@@ -3280,13 +4342,12 @@ function dpdHoja(D, grupos, days, periodoTxt) {
   const ordG = (g) => `${areaName(g.area_id)}|${g.tipo === 'lideres' ? '0' : '1'}${groupLabel(g)}`;
   filas.sort((a, b) => ordG(a.g).localeCompare(ordG(b.g), 'es') || sortName(a.e, b.e));
   const nCol = 4 + days.length, last = colL(nCol - 1);
-  // Días trabajados: A (con o sin incidencia) = 1; medio día C4/Ab4 = 0.5
-  const trab = (cods) => cods.reduce((t, c) => t + (/^A( |$)/.test(c) ? 1 : /^(C4|Ab4)( |$)/.test(c) ? 0.5 : 0), 0);
+  const trab = (cods) => cods.reduce((t, c) => t + ptsCodigo(c).trab, 0);
   const eqTxt = (g) => `${groupLabel(g)} · Líder: ${ldLider(g)}`;
   const rows = [
     [{ v: `${ldEmpresa()} · REPORTE DE ASISTENCIA · ${periodoTxt}`, s: XS.titleW }],
     [{ v: DPD_CORTA, s: XS.wrap }],
-    [{ v: 'Área', s: XS.head }, { v: 'Equipo · Líder', s: XS.head }, { v: 'Nombre del empleado', s: XS.head }, ...days.map((d) => ({ v: dayLabel(d), s: XS.head })), { v: 'Días trabajados', s: XS.head }]
+    [{ v: 'Área', s: XS.head }, { v: 'Equipo · Líder', s: XS.head }, { v: 'Nombre del empleado', s: XS.head }, ...days.map((d) => ({ v: dayLabel(d), s: XS.head })), { v: 'Puntos obtenidos', s: XS.head }]
   ];
   filas.forEach((f) => rows.push([{ v: areaName(f.g.area_id), s: XS.text }, { v: eqTxt(f.g), s: XS.text }, { v: fullName(f.e), s: XS.text }, ...f.cods.map((c) => ({ v: c, s: ldStyle(c) })), (() => { const n = trab(f.cods); return { v: n, s: ldNum(n) }; })()]));
   const lastRow = rows.length;
@@ -3299,7 +4360,7 @@ function dpdHoja(D, grupos, days, periodoTxt) {
     'Los códigos salen de los pases de lista, permisos, descansos, vacaciones aprobadas, altas y bajas registrados en la app. Un día sin registro queda vacío y no se cuenta como falta.',
     'Lo que va después de la diagonal (A / R, A / SA, A / P…) es la incidencia del día, no el pase de la tarde.',
     ...((S.areas || []).some((a) => a.requiere_lista === false) ? ['No incluye áreas que no requieren pase de lista (oficina presencial): ' + S.areas.filter((a) => a.requiere_lista === false).map((a) => a.name).join(', ') + '.'] : []),
-    'Días trabajados: cada día con asistencia (A, con o sin incidencia) cuenta 1 y cada medio día (C4 / Ab4) cuenta 0.5. Faltas, descansos, vacaciones, permisos sin asistencia y días sin registro no cuentan.',
+    'Puntos obtenidos: cada día con asistencia (A, con o sin incidencia) cuenta 1 y cada medio día (C4 / Ab4) cuenta 0.5. Faltas, descansos, vacaciones, permisos sin asistencia y días sin registro no cuentan.',
     ...(days[days.length - 1] > hoy ? [`Periodo en curso: los días posteriores al ${fmtDate(hoy)} todavía no ocurren y quedan vacíos.`] : []),
     ...(cambios.length ? ['Cambios de equipo en el periodo (el código de esos días sí aparece en su fila): ' + cambios.join(' · ')] : []),
     `Generado el ${fmtDateTime(new Date().toISOString())} por ${S.me.full_name || ''}.`
@@ -3321,36 +4382,37 @@ function dpdHoja(D, grupos, days, periodoTxt) {
 }
 // ───── Formato oficial RH (ORDEN): DÍA POR DÍA endurecido — fórmula COUNTIF, NI/CE en celda, nunca vacío (REV) ─────
 const DPD_SIG = {
-  'A': ['Asistió sin incidencias', 'Cuenta 1 día'],
-  'A / R': ['Asistió con retardo', 'Cuenta 1 día'],
-  'A / SA': ['Asistió con salida anticipada', 'Cuenta 1 día'],
-  'A / P': ['Asistió con permiso durante la jornada', 'Cuenta 1 día'],
-  'A / I': ['Asistió con inactividad', 'Cuenta 1 día'],
-  'A / DC': ['Asistió con desconexión', 'Cuenta 1 día'],
-  'A / OI': ['Asistió con otra incidencia', 'Cuenta 1 día'],
-  'P': ['Permiso sin asistencia', 'No se cuenta'],
-  'I': ['Inactividad sin asistencia', 'No se cuenta'],
-  'F': ['Falta confirmada', 'No se cuenta'],
-  'C8': ['Falta de día completo con justificante', 'No se cuenta'],
-  'Ab8': ['Falta de día completo sin justificante', 'No se cuenta'],
-  'C4': ['Medio día de ausencia con justificante', 'Cuenta 0.5 día'],
-  'Ab4': ['Medio día de ausencia sin justificante', 'Cuenta 0.5 día'],
-  'D': ['Descanso', 'No se cuenta'],
-  'V': ['Vacaciones aprobadas', 'No se cuenta'],
+  'A': ['Asistió sin incidencias', '1 punto'],
+  'A / R': ['Asistió con retardo', '1 punto'],
+  'A / SA': ['Asistió con salida anticipada', '1 punto'],
+  'A / P': ['Asistió con permiso durante la jornada', '1 punto'],
+  'A / I': ['Asistió con inactividad', '1 punto'],
+  'A / DC': ['Asistió con desconexión', '1 punto'],
+  'A / OI': ['Asistió con otra incidencia', '1 punto'],
+  'P': ['Permiso sin asistencia', '0 puntos'],
+  'I': ['Inactividad sin asistencia', '0 puntos'],
+  'F': ['Falta confirmada', '0 puntos'],
+  'C8': ['Falta de día completo con justificante', '0 puntos'],
+  'Ab8': ['Falta de día completo sin justificante', '0 puntos'],
+  'C4': ['Medio día de ausencia con justificante', '0.5 puntos'],
+  'Ab4': ['Medio día de ausencia sin justificante', '0.5 puntos'],
+  'D': ['Descanso', 'No computa'],
+  'V': ['Vacaciones aprobadas', 'No computa'],
   'NI': ['Nuevo ingreso: su primer día, contando desde la capacitación (va junto al código del día, ej. A / NI)', 'Informativo'],
-  'CE': ['Cambio de equipo: día en que pasó a otro equipo (va junto al código del día, ej. CE / A)', 'Informativo; se cuenta según el código que lo acompaña'],
-  '—': ['Día anterior al ingreso (no laboraba)', 'No se cuenta'],
-  'REV': ['Registro incompleto, revisar', 'No se cuenta hasta corregir']
+  'CE': ['Cambio de equipo: día en que pasó a otro equipo (va junto al código del día, ej. CE / A)', 'Informativo; puntúa según el código que lo acompaña'],
+  '—': ['Día anterior al ingreso (no laboraba)', 'No computa'],
+  'REV': ['Registro incompleto, revisar', '0 puntos hasta corregir']
 };
 // Estilo por código (reutiliza los rellenos del motor + CE morado y REV advertencia). NI y CE prevalecen.
 const dpdStyleRH = (c) => !c ? XS.codeRevW : /NI/.test(c) ? XS.codeV : /CE/.test(c) ? XS.codeCE : c === 'REV' ? XS.codeRevW
   : c === 'D' ? XS.codeD : /^(F|C8|Ab8)$/.test(c) ? XS.codeF : /^(C4|Ab4)$/.test(c) ? XS.codeR : XS.code;
-// Valor de días trabajados (debe coincidir con lo que calcula la fórmula COUNTIF)
-const dpdDiaVal = (c) => (/^A( \/|$)/.test(c) || /^CE \/ A( \/|$)/.test(c)) ? 1 : (/^(C4|Ab4)$/.test(c) || /^CE \/ (C4|Ab4)$/.test(c)) ? 0.5 : 0;
-// Fórmula COUNTIF con rango dinámico (sección 11 de la orden)
-function dpdFormula(r, firstCol, lastCol) {
-  const R = `${firstCol}${r}:${lastCol}${r}`;
-  return `COUNTIF(${R},"A")+COUNTIF(${R},"A /*")+COUNTIF(${R},"CE / A")+COUNTIF(${R},"CE / A /*")+(COUNTIF(${R},"C4")+COUNTIF(${R},"Ab4")+COUNTIF(${R},"CE / C4")+COUNTIF(${R},"CE / Ab4"))/2`;
+// Fórmulas vivas de cada fila: si se corrige un código en el Excel, se recalculan. Deben dar lo mismo que ptsCodigo.
+const DPD_IND = [['trab', 'Puntos obtenidos'], ['comp', 'Días computables'], ['rev', 'Registros REV'], ['sinact', 'Sin actividad programada']];
+function dpdFormulas(r, firstCol, lastCol, colRev) {
+  const R = `${firstCol}${r}:${lastCol}${r}`, n = (xs) => xs.map((x) => `COUNTIF(${R},"${x}")`).join('+');
+  const con = (k) => [k, `${k} /*`, `CE / ${k}`, `CE / ${k} /*`];
+  const sinact = n(['—', ...['D', 'V'].flatMap((k) => [k, `${k} / NI`, `CE / ${k}`, `CE / ${k} / NI`])]);
+  return { trab: `${n(con('A'))}+(${n([...con('C4'), ...con('Ab4')])})/2`, comp: `COLUMNS(${R})-${colL(colRev)}${r}-${colL(colRev + 1)}${r}-COUNTIF(${R},"NI")`, rev: `COUNTIF(${R},"*REV*")`, sinact };
 }
 // Grupo de la persona al cierre del periodo (último pase del periodo; si no, su grupo asignado)
 function dpdCierre(D, e, days) {
@@ -3398,23 +4460,24 @@ function dpdHojaRH(D, grupos, days, meta) {
   }
   if (!filas.length) return { vacio: true, enCurso };
   filas.sort((a, b) => a.eqTxt.localeCompare(b.eqTxt, 'es') || sortName(a.e, b.e));
-  const nCol = 3 + dias.length + 1, last = colL(nCol - 1);
+  const nCol = 3 + dias.length + DPD_IND.length, last = colL(nCol - 1);
   const firstDayCol = colL(3), lastDayCol = colL(3 + dias.length - 1);
   const rows = [
     [{ v: meta.titulo, s: XS.title }],
     [{ v: DPD_CLAVES_ORDEN, s: XS.wrap }],
-    [{ v: 'Área', s: XS.head }, { v: 'Equipo · Líder', s: XS.head }, { v: 'Nombre del empleado', s: XS.head }, ...dias.map((d) => ({ v: dayLabel(d), s: XS.head })), { v: 'Días trabajados', s: XS.head }]
+    [{ v: 'Área', s: XS.head }, { v: 'Equipo · Líder', s: XS.head }, { v: 'Nombre del empleado', s: XS.head }, ...dias.map((d) => ({ v: dayLabel(d), s: XS.head })), ...DPD_IND.map(([, l]) => ({ v: l, s: XS.head }))]
   ];
   const usados = new Set(['NI', 'CE']);
   filas.forEach((f, i) => {
-    const r = 4 + i;
+    const r = 4 + i, fx = dpdFormulas(r, firstDayCol, lastDayCol, 3 + dias.length + 2);
+    f.tot = { trab: 0, comp: 0, rev: 0, sinact: 0 }; f.cods.forEach((c) => { const p = ptsCodigo(c); Object.keys(p).forEach((k) => { f.tot[k] += p[k]; }); });
     const cels = f.cods.map((c) => {
       if (/NI/.test(c)) usados.add('NI'); if (/CE/.test(c)) usados.add('CE');
       usados.add(c.replace(/^CE \/ /, '').replace(/ \/ NI$/, ''));
       return { v: c, s: dpdStyleRH(c) };
     });
     rows.push([{ v: f.area, s: XS.text }, { v: f.eqTxt, s: XS.text }, { v: fullName(f.e), s: XS.text }, ...cels,
-      { f: dpdFormula(r, firstDayCol, lastDayCol), v: f.cods.reduce((t, c) => t + dpdDiaVal(c), 0), s: XS.diasFmt }]);
+      ...DPD_IND.map(([k]) => ({ f: fx[k], v: f.tot[k], s: k === 'trab' ? XS.diasFmt : XS.int }))]);
   });
   const lastRow = rows.length;
   // Significado de los códigos
@@ -3428,7 +4491,9 @@ function dpdHojaRH(D, grupos, days, meta) {
     'Los códigos salen de los pases de lista, permisos, descansos, vacaciones aprobadas, altas y bajas registrados en la app.',
     'Lo que va después de la diagonal es la incidencia del día.',
     `No incluye áreas que no requieren pase de lista (oficina presencial)${admin.length ? ': ' + admin.join(', ') : ''}.`,
-    'Días trabajados: cada día con asistencia (A o CE / A, con o sin incidencia) cuenta 1 y cada medio día (C4 / Ab4) cuenta 0.5. Faltas, descansos, vacaciones y permisos sin asistencia no cuentan.',
+    'Puntos obtenidos: cada día con asistencia (A, con o sin incidencia) vale 1 y cada medio día (C4 / Ab4) vale 0.5. Faltas y permisos sin asistencia valen 0. NI y CE no suman ni restan.',
+    'Días computables: días con asistencia, medio día, falta o permiso. No incluye REV, descansos, vacaciones ni días antes del ingreso.',
+    'Registros REV: días sin registro o incompletos; valen 0 hasta corregirse y no son faltas. Sin actividad programada: descansos, vacaciones y días antes del ingreso.',
     cambiosNota.length ? 'Cambios de equipo en el periodo: ' + cambiosNota.join(' · ') + '.' : 'Cambios de equipo en el periodo: ninguno.',
     ingresosNota.length ? 'Nuevos ingresos en el periodo: ' + ingresosNota.join(' · ') + '.' : 'Nuevos ingresos en el periodo: ninguno.',
     ...(enCurso ? [`Periodo en curso: el reporte llega hasta el ${fmtDate(dias[dias.length - 1])}; los días posteriores aún no ocurren.`] : []),
@@ -3436,12 +4501,12 @@ function dpdHojaRH(D, grupos, days, meta) {
   ];
   notas.forEach((n) => rows.push([{ v: '• ' + n, s: XS.base }]));
   return {
-    name: 'DÍA POR DÍA', rows, cols: [15, 13, 22, ...dias.map(() => 10.5), 11],
+    name: 'DÍA POR DÍA', rows, cols: [15, 13, 22, ...dias.map(() => 10.5), 11, 12, 10, 12.5],
     heights: Object.assign([], { 0: 26, 1: 32, 2: 30 }),
     merges: [`A1:${last}1`, `A2:${last}2`],
     freeze: [4, 3], printRows: ['3', '3'], autoFilter: `A3:${last}${lastRow}`,
     portrait: false, oficio: dias.length > 16, footer: ldPie(),
-    vacio: false, enCurso, cambios: cambiosNota, ingresos: ingresosNota, personas: filas.length, revList, sinIngreso
+    vacio: false, enCurso, cambios: cambiosNota, ingresos: ingresosNota, personas: filas.length, revList, sinIngreso, puntos: filas.map((f) => ({ n: fullName(f.e), eq: f.eqTxt, ...f.tot }))
   };
 }
 const DPD_CLAVES_ORDEN = 'Claves: A asistió sin incidencias · A / R retardo · A / SA salida anticipada · A / P permiso con asistencia · A / I inactividad · A / DC desconexión · A / OI otra incidencia · P permiso sin asistencia · F falta · C8 / Ab8 falta de día completo con / sin justificante · C4 / Ab4 medio día con / sin justificante · D descanso · V vacaciones · NI nuevo ingreso (primer día, incluida la capacitación) · CE cambio de equipo · — no laboraba · REV revisar. Detalle completo al final de la hoja.';
@@ -3457,7 +4522,8 @@ function dpdResumenDescargar(hoja, nombre, onDescargar) {
     ${nC ? `<div style="margin-top:8px"><b>Cambios de equipo</b>${li(hoja.cambios)}</div>` : ''}
     ${nI ? `<div style="margin-top:8px"><b>Nuevos ingresos</b>${li(hoja.ingresos)}</div>` : ''}
     ${adv.length ? `<div class="notice n-warn" style="margin-top:10px">${adv.join('<br>')}</div>` : '<div class="notice n-ok" style="margin-top:10px">Sin inconsistencias detectadas: ningún día vacío, líderes y Administrativos excluidos, una fila por persona.</div>'}`;
-  modal({ title: 'Resumen antes de generar', body, actions: [{ label: 'Cancelar' }, { label: 'Descargar Excel', cls: 'primary', run: () => onDescargar() }] });
+  const tabla = `<details style="margin-top:10px"><summary class="btn sm" style="display:inline-flex">Ver puntos por persona</summary><div style="overflow-x:auto;margin-top:8px"><table class="tbl"><thead><tr><th>Persona</th>${DPD_IND.map(([, l]) => `<th>${l}</th>`).join('')}</tr></thead><tbody>${hoja.puntos.map((x) => `<tr><td><b>${esc(x.n)}</b><br><span class="small muted">${esc(x.eq)}</span></td>${DPD_IND.map(([k]) => `<td>${x[k]}</td>`).join('')}</tr>`).join('')}</tbody></table></div></details>`;
+  modal({ title: 'Resumen antes de generar', wide: true, body: body + tabla, actions: [{ label: 'Cancelar' }, { label: 'Descargar Excel', cls: 'primary', run: () => onDescargar() }] });
 }
 function imprimirAsistencia() {
   const t = todayMX(), grupos = ldGrupos();
@@ -3626,38 +4692,79 @@ async function respaldoCompleto(btn) {
 const US = { ver: 'activos' };
 async function viewUsuarios() {
   const v = $('#view');
-  const [todos, ua] = await Promise.all([rpc('usuarios_admin').catch(() => db('profiles').order('full_name').get()), db('user_areas').get()]);
+  const [todos, ua, porCerrar] = await Promise.all([rpc('usuarios_admin').catch(() => db('profiles').order('full_name').get()), db('user_areas').get(), rpc('usuarios_por_cerrar').catch(() => [])]);
+  const aMedias = new Map(porCerrar.filter((x) => x.caso === 'baja_incompleta').map((x) => [x.user_id, x])), deBaja = porCerrar.filter((x) => x.caso === 'colaborador_baja');
+  const falta = (x) => [x.areas && 'quitar áreas', (x.equipos || []).length && 'liberar equipos', x.sin_bloqueo && 'bloquear su inicio de sesión'].filter(Boolean).join(', ');
   S.profiles = todos;
   const nBaja = todos.filter((p) => !p.active).length;
   const profiles = todos.filter((p) => US.ver === 'baja' ? !p.active : p.active);
   const areasOf = (id) => ua.filter((x) => x.user_id === id).map((x) => x.area_id);
-  v.innerHTML = `<div class="pagehead"><div><h1>Usuarios</h1><div class="muted small">${todos.length - nBaja} activos${nBaja ? ` · ${nBaja} dados de baja` : ''}</div></div><div class="row" style="gap:6px"><button class="btn" id="respaldo" title="Descarga un ZIP con todos los datos, usuarios y archivos">Respaldo completo</button><button class="btn primary" id="nu">+ Nuevo usuario</button></div></div>
+  v.innerHTML = `<div class="pagehead"><div><h1>Usuarios</h1><div class="muted small">${todos.length - nBaja} activos${nBaja ? ` · ${nBaja} dados de baja` : ''}</div></div><div class="row" style="gap:6px">${CFG.mfa ? '<button class="btn" id="mfaSeg">Verificación en dos pasos</button>' : ''}<button class="btn" id="respaldo" title="Descarga un ZIP con todos los datos, usuarios y archivos">Respaldo completo</button><button class="btn primary" id="nu">+ Nuevo usuario</button></div></div>
   <div class="notice n-info" style="margin-bottom:12px">Dirección, Nómina y Administrador ven todas las áreas. RH, Supervisores necesitan sus áreas marcadas. A los Team Leaders se les asigna su grupo en “Áreas y grupos”.</div>
+  ${deBaja.length ? `<div class="notice n-warn" style="margin-bottom:12px"><b>Colaboradores dados de baja con cuenta activa:</b><div class="list" style="margin-top:8px">${deBaja.map((x) => `<div class="item" style="gap:8px;flex-wrap:wrap"><span class="grow"><b>${esc(x.nombre)}</b>${(x.equipos || []).length ? `<br><span class="small muted">Encabeza ${esc(x.equipos.join(', '))}</span>` : ''}</span><button type="button" class="btn sm primary" data-cerrar="${x.user_id}">Cerrar cuenta…</button></div>`).join('')}</div></div>` : ''}
+  ${aMedias.size ? `<div class="notice n-warn" style="margin-bottom:12px"><b>${aMedias.size} ${aMedias.size === 1 ? 'baja de usuario quedó' : 'bajas de usuario quedaron'} a medias.</b> Complétalas en “Dados de baja”.</div>` : ''}
   <div class="seg" role="group" aria-label="Ver" style="margin-bottom:12px"><button type="button" data-usv="activos" class="${US.ver === 'activos' ? 'on' : ''}">Activos</button><button type="button" data-usv="baja" class="${US.ver === 'baja' ? 'on' : ''}">Dados de baja${nBaja ? ` (${nBaja})` : ''}</button></div>
   <div class="card scrollx"><table class="tbl"><thead><tr><th>Usuario</th><th>Rol</th><th>Áreas</th><th>Estado</th><th></th></tr></thead><tbody>${profiles.length ? '' : `<tr><td colspan="5" class="empty">${US.ver === 'baja' ? 'No hay usuarios dados de baja.' : 'Sin usuarios activos.'}</td></tr>`}
   ${profiles.map((p) => `<tr><td><b>${esc(p.full_name)}</b><br><span class="small muted">${esc(p.email || '')}</span></td>
     <td>${p.role ? esc(ROLES[p.role]) : '<span class="badge b-warn">Sin rol</span>'}</td>
     <td class="small">${['developer', 'director', 'nomina'].includes(p.role) ? '<span class="muted">Todas</span>' : p.role === 'tl' ? esc(S.groups.filter((g) => g.tl_id === p.id).map((g) => areaName(g.area_id) + ' · ' + g.name).join(', ') || 'Sin grupo') : esc(areasOf(p.id).map(areaName).join(', ') || '—')}</td>
-    <td>${p.active ? '<span class="badge b-ok">Activo</span>' : '<span class="badge b-mut">Dado de baja</span>'}</td>
-    <td style="white-space:nowrap">${p.id === S.me.id ? '<span class="small muted">Tú</span>' : !p.active ? `<button class="btn sm primary" data-react="${p.id}">Reactivar</button>` : `<button class="btn sm" data-ed="${p.id}">Editar</button> <button class="btn sm" data-pm="${p.id}">Permisos${Object.keys(p.permisos || {}).length ? ' <span class="badge b-warn">' + Object.keys(p.permisos).length + '</span>' : ''}</button>`}</td></tr>`).join('')}
+    <td>${p.active ? '<span class="badge b-ok">Activo</span>' : aMedias.has(p.id) ? `<span class="badge b-warn">Baja incompleta</span><br><span class="small muted">Falta ${esc(falta(aMedias.get(p.id)))}</span>` : '<span class="badge b-mut">Dado de baja</span>'}</td>
+    <td style="white-space:nowrap">${p.id === S.me.id ? '<span class="small muted">Tú</span>' : p.role === 'developer' && adminLimitado() ? '<span class="small muted">Solo el Administrador principal</span>' : !p.active ? `${aMedias.has(p.id) ? `<button class="btn sm primary" data-completar="${p.id}">Completar baja</button> ` : ''}<button class="btn sm primary" data-react="${p.id}">Reactivar</button>` : `<button class="btn sm" data-ed="${p.id}">Editar</button> ${CFG.puestos && ['director', 'nomina', 'rh_general', 'rh_area'].includes(p.role) && !adminLimitado() ? `<button class="btn sm" data-pu="${p.id}">Puesto</button> ` : ''}${CFG.mfa && !adminLimitado() ? `<button class="btn sm" data-mr="${p.id}">Recuperar acceso</button> ` : ''}<button class="btn sm" data-pm="${p.id}">Permisos${Object.keys(p.permisos || {}).length ? ' <span class="badge b-warn">' + Object.keys(p.permisos).length + '</span>' : ''}</button>`}</td></tr>`).join('')}
   </tbody></table></div>`;
   $('#nu').onclick = () => userForm(null, [], () => viewUsuarios());
   $('#respaldo').onclick = (ev) => respaldoCompleto(ev.currentTarget);
   $$('[data-ed]').forEach((b) => b.onclick = () => { const p = profiles.find((x) => x.id === b.dataset.ed); userForm(p, areasOf(p.id), () => viewUsuarios()); });
   $$('[data-pm]').forEach((b) => b.onclick = () => permisosForm(profiles.find((x) => x.id === b.dataset.pm), () => viewUsuarios()));
+  $$('[data-pu]').forEach((b) => b.onclick = () => puestoForm(profiles.find((x) => x.id === b.dataset.pu)).catch((e) => toast(e.message, true)));
+  $$('[data-mr]').forEach((b) => b.onclick = () => recuperarAcceso(profiles.find((x) => x.id === b.dataset.mr)));
+  if ($('#mfaSeg')) $('#mfaSeg').onclick = () => mfaSeguimiento().catch((e) => toast(e.message, true));
   $$('[data-usv]').forEach((b) => b.onclick = () => { US.ver = b.dataset.usv; viewUsuarios(); });
+  $$('[data-cerrar]').forEach((b) => b.onclick = () => bajaUsuario(todos.find((x) => x.id === b.dataset.cerrar), () => viewUsuarios()));
+  $$('[data-completar]').forEach((b) => b.onclick = async () => { b.disabled = true; try { await cerrarCuenta(profiles.find((x) => x.id === b.dataset.completar)); } catch (e) { toast(e.message, true); } viewUsuarios(); });
   $$('[data-react]').forEach((b) => b.onclick = () => reactivarUsuario(profiles.find((x) => x.id === b.dataset.react)));
 }
+// Puesto de RH: define qué puede hacer con los movimientos de equipo. Nadie lo tiene por omisión.
+async function puestoForm(p) {
+  const d = await rpc('puestos_admin'), de = (x) => [x.autoriza && 'autoriza movimientos', x.gestiona && 'solicita y aplica los autorizados', x.consulta && 'consulta y da seguimiento', x.consulta_pago && 've la quincena afectada'].filter(Boolean).join(', ') || 'sin facultades sobre movimientos';
+  const xs = d.catalogo.filter((x) => x.roles.includes(p.role)), f = [{ k: 'puesto', label: 'Puesto', type: 'select', full: true, val: d.asignados[p.id] || '', options: [['', 'Sin puesto (no interviene en movimientos)'], ...xs.map((x) => [x.clave, x.nombre])] }];
+  modal({ title: 'Puesto · ' + p.full_name, body: fieldsHtml(f) + `<ul class="small muted">${xs.map((x) => `<li><b>${esc(x.nombre)}</b>: ${esc(de(x))}</li>`).join('')}</ul>`, actions: [{ label: 'Cancelar' }, { label: 'Guardar', cls: 'primary', run: async ({ el }) => { await rpc('puesto_asignar', { p_user: p.id, p_puesto: readFields(el, f).puesto || null }); toast('Puesto guardado'); } }] });
+}
+// Recuperar acceso: contraseña temporal nueva y retiro de sus dispositivos. La base exige Administrador sin restricciones con su doble factor.
+function recuperarAcceso(p) {
+  const f = [{ k: 'password', label: 'Contraseña temporal', req: true, full: true, val: genPass(), hint: 'Compártela por un medio seguro.' }, { k: 'motivo', label: 'Motivo y cómo confirmaste su identidad', type: 'textarea', req: true, full: true }];
+  modal({ title: 'Recuperar acceso · ' + p.full_name, body: '<div class="notice n-warn">Se cierran sus sesiones, cambia su contraseña y se retiran sus dispositivos de verificación. Al entrar tendrá que registrar uno nuevo si su rol lo requiere. Queda registrado con tu nombre.</div>' + fieldsHtml(f), actions: [{ label: 'Cancelar' }, { label: 'Recuperar acceso', cls: 'danger solid', run: async ({ el }) => { const v = readFields(el, f); await adminUsers({ action: 'mfa_reset', user_id: p.id, password: v.password, motivo: v.motivo }); toast('Acceso recuperado. Comparte la contraseña temporal.'); } }] });
+}
+async function mfaSeguimiento() {
+  const s = await rpc('mfa_seguimiento'), falta = s.personas.filter((x) => !x.dispositivos), si = (ok, t) => `<li>${ok ? '✓' : '○'} ${t}</li>`;
+  const f = [{ k: 'd', label: 'Obligatoria desde', type: 'date', val: addDays(todayMX(), 8), min: addDays(todayMX(), 8), req: true, hint: 'Aviso mínimo de siete días.' }];
+  const listo = s.admin_respaldado && s.recuperacion_probada;
+  modal({ title: 'Verificación en dos pasos por rol', wide: true, body: `<div class="notice ${s.desde ? 'n-warn' : 'n-info'}">${s.desde ? `Obligatoria desde <b>${fmtDateTime(s.desde)}</b> para Administrador, Dirección, Nómina y RH.` : 'Todavía es voluntaria. Al programarla, los roles incluidos ven el aviso con los días que faltan.'}</div>
+      <ul style="list-style:none;padding:0">${si(s.admin_respaldado, 'Respaldo del Administrador: dos con dispositivo, o uno con dos dispositivos')}${si(s.recuperacion_probada, 'Recuperación de cuenta comprobada')}${si(!falta.length, `${s.personas.length - falta.length} de ${s.personas.length} personas registradas`)}</ul>
+      <div class="scrollx"><table class="tbl"><thead><tr><th>Persona</th><th>Rol</th><th>Dispositivos</th></tr></thead><tbody>${s.personas.map((x) => `<tr><td>${esc(x.nombre)}</td><td>${esc(ROLES[x.rol])}</td><td>${x.dispositivos || '<span class="badge b-warn">Pendiente</span>'}</td></tr>`).join('')}</tbody></table></div>${s.desde || !listo ? '' : fieldsHtml(f)}`,
+    actions: [{ label: 'Cerrar' }, ...(s.desde ? [{ label: 'Suspender', cls: 'danger', run: async () => { if (!(await confirmBox('Suspender la obligación', 'Vuelve a ser voluntaria. Los dispositivos registrados se conservan.', { okLabel: 'Suspender' }))) return false; await rpc('mfa_programar', { p_desde: null }); toast('Obligación suspendida'); } }]
+      : listo ? [{ label: 'Programar', cls: 'primary', run: async ({ el }) => { await rpc('mfa_programar', { p_desde: readFields(el, f).d + 'T12:00:00-06:00' }); toast('Programada. Ya se muestra el aviso.'); } }] : [])] });
+}
 const adminUsers = (body) => http('/functions/v1/admin-users', { method: 'POST', body });
+// Administrador con algún módulo o acción quitados: no modifica a otros Administradores (la base también lo impide)
+const adminLimitado = () => Object.values(myPerm()).some((x) => x === false);
+// Cierra la cuenta: sin acceso, sin áreas y sin equipos en una sola operación; después bloquea el inicio de sesión. Se puede repetir.
+async function cerrarCuenta(p) {
+  await rpc('usuario_dar_baja', { p_id: p.id });
+  await db('user_areas').eq('user_id', p.id).remove();   // bases sin la baja en una sola operación
+  await loadCatalogs();
+  try { await adminUsers({ action: 'ban', user_id: p.id }); } catch (e) { toast('Ya no tiene acceso a nada, pero falta bloquear su inicio de sesión: ' + e.message + '. Usa “Completar baja” en Dados de baja.', true); return false; }
+  toast(p.full_name + ' quedó dado de baja'); return true;
+}
 // Dar de baja: bloquea su acceso, le quita áreas y equipos; su nombre se conserva en el historial
-function bajaUsuario(p, done) {
-  modal({ title: 'Dar de baja · ' + p.full_name, body: `<div class="notice n-warn">Al darlo de baja:<ul style="margin:6px 0 0 18px;padding:0"><li>ya no puede entrar a la app (su sesión deja de funcionar);</li><li>se le quitan sus áreas${S.groups.some((g) => g.tl_id === p.id) ? ' y deja de ser líder de: <b>' + esc(S.groups.filter((g) => g.tl_id === p.id).map((g) => g.name).join(', ')) + '</b>' : ''};</li><li>sale de la lista de usuarios (queda en “Dados de baja”).</li></ul></div>
+function bajaUsuario(p, done, intro) {
+  const eqs = S.groups.filter((g) => g.tl_id === p.id);
+  const f = eqs.map((g, i) => ({ k: 'rel' + i, label: `Quién encabeza ${g.name}`, type: 'select', full: true, options: [['', 'Dejar sin líder por ahora'], ...S.profiles.filter((x) => x.active && x.id !== p.id && x.role === (g.tipo === 'lideres' ? 'supervisor' : 'tl')).map((x) => [x.id, x.full_name])] }));
+  modal({ title: 'Dar de baja · ' + p.full_name, body: `${intro ? `<div class="notice n-info">${esc(intro)}</div>` : ''}<div class="notice n-warn">Al dar de baja su cuenta:<ul style="margin:6px 0 0 18px;padding:0"><li>ya no puede entrar a la app (su sesión deja de funcionar);</li><li>se le quitan sus áreas${eqs.length ? ' y deja de ser líder de: <b>' + esc(eqs.map((g) => g.name).join(', ')) + '</b>' : ''};</li><li>sale de la lista de usuarios (queda en “Dados de baja”).</li></ul></div>${eqs.length ? fieldsHtml(f) : ''}
     <div class="small muted" style="margin-top:8px">Todo lo que registró se conserva con su nombre. Si fue un error, puedes reactivarlo.</div>`,
-    actions: [{ label: 'Cancelar' }, { label: 'Dar de baja', cls: 'danger solid', run: async () => {
-      await rpc('usuario_dar_baja', { p_id: p.id });
-      await db('user_areas').eq('user_id', p.id).remove();
-      try { await adminUsers({ action: 'ban', user_id: p.id }); } catch (e) { toast('Quedó dado de baja, pero no se pudo bloquear su inicio de sesión: ' + e.message + '. Aun así ya no tiene acceso a nada.', true); done(); return; }
-      toast(p.full_name + ' quedó dado de baja'); done();
+    actions: [{ label: 'Cancelar' }, { label: 'Dar de baja', cls: 'danger solid', run: async ({ el }) => {
+      const v = readFields(el, f);
+      for (const [i, g] of eqs.entries()) if (v['rel' + i]) await mustUpdate(db('groups').eq('id', g.id).update({ tl_id: v['rel' + i] }), 'el equipo ' + g.name);
+      await cerrarCuenta(p); done();
     } }] });
 }
 async function reactivarUsuario(p) {
@@ -3678,13 +4785,13 @@ function borrarUsuario(p, done) {
 function permisosForm(p, done) {
   if (!p.role) return toast('Primero asígnale un rol', true);
   const per = { ...(p.permisos || {}) };
-  const mods = Object.entries(VIEWS).filter(([k]) => !['usuarios', 'catalogos_dev'].includes(k));
+  const mods = Object.entries(VIEWS).filter(([k]) => !['usuarios', 'catalogos_dev', 'tablero', 'inicio'].includes(k));
   const modRow = ([k, v]) => { const enRol = v.roles.includes(p.role); const on = enRol && per['mod.' + k] !== false;
-    return `<label class="item" style="gap:10px;${enRol ? '' : 'opacity:.55'}"><input type="checkbox" data-pmod="${k}"${on ? ' checked' : ''}${enRol ? '' : ' disabled'}><span class="grow">${esc(v.label)}${MOD_DB.includes(k) ? ' <span class="small muted">· se bloquea también en la base de datos</span>' : ''}${enRol ? '' : '<br><span class="small muted">No incluido en el rol ' + esc(ROLES[p.role]) + '; cambia el rol para darlo</span>'}</span>${enRol && per['mod.' + k] === false ? '<span class="badge b-warn">Quitado</span>' : ''}</label>`; };
+    return `<label class="item" style="gap:10px;${enRol ? '' : 'opacity:.55'}"><input type="checkbox" data-pmod="${k}"${on ? ' checked' : ''}${enRol ? '' : ' disabled'}><span class="grow">${esc(v.label)}${MOD_DB.includes(k) ? ' <span class="small muted">· se bloquea también en la base de datos</span>' : ' <span class="small muted">· solo quita la pantalla</span>'}${enRol ? '' : '<br><span class="small muted">No incluido en el rol ' + esc(ROLES[p.role]) + '; cambia el rol para darlo</span>'}</span>${enRol && per['mod.' + k] === false ? '<span class="badge b-warn">Quitado</span>' : ''}</label>`; };
   const accRow = ([k, a]) => { const def = a.roles.includes(p.role), puede = def || a.dar.includes(p.role); const on = typeof per[k] === 'boolean' ? per[k] : def;
     return `<label class="item" style="gap:10px;${puede ? '' : 'opacity:.55'}"><input type="checkbox" data-pacc="${k}"${on ? ' checked' : ''}${puede ? '' : ' disabled'}><span class="grow">${esc(a.label)}<br><span class="small muted">${def ? 'Incluida en su rol' : puede ? 'No viene en su rol; se le puede dar' : 'No disponible para este rol'}${a.db ? ' · se aplica en la base de datos' : ' · solo en pantalla'}</span></span>${typeof per[k] === 'boolean' && per[k] !== def ? `<span class="badge b-warn">${per[k] ? 'Dado' : 'Quitado'}</span>` : ''}</label>`; };
   modal({ title: 'Permisos · ' + p.full_name, wide: true,
-    body: `<div class="notice n-info">Rol: <b>${esc(ROLES[p.role])}</b>. Las casillas parten de lo que da su rol; desmarca para quitar o marca para dar. Lo que no cambies sigue al rol si después le cambias el rol.</div>
+    body: `<div class="notice n-info">Rol: <b>${esc(ROLES[p.role])}</b>. Las casillas parten de lo que da su rol; desmarca para quitar o marca para dar. Si después le cambias el rol, estos ajustes se borran y empieza con los del rol nuevo.</div>
       <div class="eyebrow" style="margin:12px 0 6px">Módulos que ve</div><div class="list">${mods.map(modRow).join('')}</div>
       <div class="eyebrow" style="margin:12px 0 6px">Acciones</div><div class="list">${Object.entries(PERM_ACC).map(accRow).join('')}</div>`,
     actions: [{ label: 'Cancelar' }, { label: 'Restablecer al rol', run: async () => { await db('profiles').eq('id', p.id).updateMin({ permisos: {} }); toast('Permisos del rol restablecidos'); done(); } },
@@ -3706,7 +4813,7 @@ function userForm(p, areas, done) {
     { k: 'full_name', label: 'Nombre completo', req: true, val: p ? p.full_name : '' },
     { k: 'email', label: 'Correo (con el que entra)', type: 'email', req: true, val: p ? p.email || '' : '', hint: isNew ? '' : 'Si lo cambias, desde ese momento entra con el correo nuevo y su misma contraseña.' },
     ...(isNew ? [{ k: 'password', label: 'Contraseña temporal', req: true, val: genPass(), hint: 'Compártela por un medio seguro; la persona la cambia al entrar.' }] : []),
-    { k: 'role', label: 'Rol', type: 'select', req: true, val: p ? p.role || '' : '', options: [['', 'Elegir…'], ...Object.entries(ROLES)] },
+    { k: 'role', label: 'Rol', type: 'select', req: true, val: p ? p.role || '' : '', options: [['', 'Elegir…'], ...Object.entries(ROLES).filter(([k]) => k !== 'developer' || !adminLimitado())] },
   ];
   const areaBox = `<div><div class="eyebrow" style="margin-bottom:6px">Áreas (RH y Supervisores)</div><div class="chips">${S.areas.map((a) => `<label class="chip" style="display:inline-flex;align-items:center;gap:6px"><input type="checkbox" value="${a.id}"${areas.includes(a.id) ? ' checked' : ''}>${esc(a.name)}</label>`).join('')}</div></div>`;
   const um = modal({
@@ -3715,6 +4822,16 @@ function userForm(p, areas, done) {
       const v = readFields(el, f);
       const sel = $$('.chips input:checked', el).map((i) => i.value);
       let id = p && p.id;
+      const cambiaRol = !isNew && p.role && v.role !== p.role;
+      if (cambiaRol) {
+        const eq = (await db('groups').eq('tl_id', id).get()).filter((g) => v.role !== (g.tipo === 'lideres' ? 'supervisor' : 'tl')), np = Object.keys(p.permisos || {}).length;
+        const ok = await confirmBox('Cambiar rol', `<b>${esc(p.full_name)}</b> pasa de <b>${esc(ROLES[p.role])}</b> a <b>${esc(ROLES[v.role])}</b>.<ul style="margin:8px 0 0 18px;padding:0">
+          <li>${eq.length ? `Deja de encabezar <b>${esc(eq.map((g) => g.name).join(', '))}</b>; ${eq.length === 1 ? 'queda' : 'quedan'} sin líder hasta que asignes otro en Áreas y grupos.` : 'No encabeza equipos que deba dejar.'}</li>
+          <li>${np ? `Se quitan sus ${np} permisos individuales y empieza con los del rol nuevo.` : 'Empieza con los permisos del rol nuevo.'}</li>
+          <li>Áreas marcadas: <b>${esc(sel.map(areaName).join(', ') || 'ninguna')}</b>. Revisa que sean las que necesita.</li></ul>`, { okLabel: 'Cambiar rol' });
+        if (!ok) return false;
+        for (const g of eq) await mustUpdate(db('groups').eq('id', g.id).update({ tl_id: null }), 'el equipo ' + g.name);
+      }
       if (isNew) {
         if (v.password.length < 10) throw new Error('La contraseña debe tener al menos 10 caracteres.');
         const r = await http('/functions/v1/admin-users', { method: 'POST', body: { action: 'create', email: v.email, password: v.password, full_name: v.full_name } });
@@ -3725,11 +4842,11 @@ function userForm(p, areas, done) {
         if (!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(email)) throw new Error('Escribe un correo válido.');
         await adminUsers({ action: 'update_email', user_id: id, email });
       }
-      await db('profiles').eq('id', id).updateMin({ full_name: v.full_name, role: v.role, email });
+      await db('profiles').eq('id', id).updateMin({ full_name: v.full_name, role: v.role, email, ...(cambiaRol ? { permisos: {} } : {}) });
       const toDel = areas.filter((a) => !sel.includes(a)); const toAdd = sel.filter((a) => !areas.includes(a));
       for (const a of toDel) await db('user_areas').eq('user_id', id).eq('area_id', a).remove();
       if (toAdd.length) await db('user_areas').insert(toAdd.map((a) => ({ user_id: id, area_id: a })));
-      toast(isNew ? 'Usuario creado' : 'Usuario actualizado'); done();
+      await loadCatalogs(); toast(isNew ? 'Usuario creado' : 'Usuario actualizado'); done();
     } }]
   });
   const ub = document.getElementById('ub'), ud = document.getElementById('ud');
@@ -3818,8 +4935,7 @@ async function viewCatalogos() {
   $$('[data-oe]').forEach((b) => b.onclick = () => openEmployee(b.dataset.oe));
   $$('[data-mv]').forEach((sel) => sel.onchange = async () => {
     const e = emps.find((x) => x.id === sel.dataset.mv), g = S.groups.find((x) => x.id === sel.value); if (!g) return;
-    if (!(await confirmBox('Mover de grupo', `¿Mover a <b>${esc(fullName(e))}</b> a <b>${esc(groupLabel(g))}</b>?`, { okLabel: 'Mover' }))) { sel.value = ''; return; }
-    try { await mustUpdate(db('employees').eq('id', e.id).update({ group_id: g.id }), 'la persona'); toast('Movido a ' + groupLabel(g)); viewCatalogos(); } catch (er) { toast(er.message, true); sel.value = ''; }
+    pedirMotivoEq('Mover de grupo', `¿Mover a <b>${esc(fullName(e))}</b> a <b>${esc(groupLabel(g))}</b>?`, async (mo) => { await moverEquipo([e.id], g.id, mo); toast('Movido a ' + groupLabel(g)); viewCatalogos(); }, () => { sel.value = ''; });
   });
   const na = $('#na'); if (na) na.onclick = () => simpleForm('Nueva área', [{ k: 'name', label: 'Nombre', req: true, full: true }], (x) => db('areas').insert([x]));
   $$('[data-ea]').forEach((b) => b.onclick = () => { const a = S.areas.find((x) => x.id === b.dataset.ea); simpleForm('Editar área', [{ k: 'name', label: 'Nombre', req: true, val: a.name }, { k: 'hora_cierre', label: 'Pase de la tarde desde', type: 'time', req: true, val: String(a.hora_cierre || '16:00').slice(0, 5) }, { k: 'min_por_grupo', label: 'Mínimo de personas por grupo', type: 'number', req: true, val: a.min_por_grupo ?? 15 }, { k: 'requiere_lista', label: 'Pase de lista', type: 'select', val: a.requiere_lista === false ? '0' : '1', options: [['1', 'Sí: se pasa lista todos los días'], ['0', 'No: oficina presencial (se paga completo; RH registra solo faltas o permisos)']] }, { k: 'active', label: 'Estado', type: 'select', val: a.active ? '1' : '0', options: [['1', 'Activa'], ['0', 'Inactiva']] }], (x) => { if (!Number.isInteger(x.min_por_grupo) || x.min_por_grupo < 0) throw new Error('Mínimo: un número entero.'); return mustUpdate(db('areas').eq('id', a.id).update({ name: x.name, hora_cierre: x.hora_cierre, min_por_grupo: x.min_por_grupo, requiere_lista: x.requiere_lista !== '0', active: x.active === '1' })); }, 'Hora de Ciudad de México para el pase de la tarde. Los grupos de agentes con menos personas que el mínimo aparecen como "por llenar".'); });
@@ -3866,14 +4982,15 @@ async function addToGroupForm(g) {
     <div class="row" style="gap:8px;flex-wrap:wrap"><input class="inp grow" id="ag_q" placeholder="Buscar por nombre o número" aria-label="Buscar">
       <label class="row small" style="gap:6px"><input type="checkbox" id="ag_todos"> Mostrar también personas de otros grupos</label></div>
     <div class="row small"><span class="grow muted" id="ag_n"></span><button type="button" class="btn sm ghost" id="ag_all"></button></div>
-    <div class="pick-list" id="ag_list"></div>`,
-    actions: [{ label: 'Cancelar' }, { label: 'Agregar al grupo', cls: 'primary', run: async () => {
+    <div class="pick-list" id="ag_list"></div>${fieldsHtml([MOTIVO_EQ])}`,
+    actions: [{ label: 'Cancelar' }, { label: 'Agregar al grupo', cls: 'primary', run: async ({ el }) => {
+      const mo = readFields(el, [MOTIVO_EQ]).motivo;
       if (!sel.size) throw new Error('Selecciona al menos una persona.');
       const ids = [...sel];
       const moved = emps.filter((e) => sel.has(e.id) && e.group_id).length;
       if (moved && !(await confirmBox('Cambiar de grupo', `${moved} de las personas seleccionadas ya están en otro grupo y se moverán a <b>${esc(groupLabel(g))}</b>.`, { okLabel: 'Mover' }))) return false;
-      const done = await db('employees').in('id', ids).update({ group_id: g.id });
-      toast(`${done.length} persona(s) agregada(s) a ${groupLabel(g)}`); viewCatalogos();
+      const n = await moverEquipo(ids, g.id, mo);
+      toast(`${n} persona(s) agregada(s) a ${groupLabel(g)}`); viewCatalogos();
     } }] });
   $('#ag_q', m.el).oninput = (e) => { q = norm(e.target.value); draw(m.el); };
   $('#ag_todos', m.el).onchange = (e) => { todos = e.target.checked; draw(m.el); };
@@ -4287,13 +5404,13 @@ function evidenceAddForm(c, onDone) {
   fb.wire(m.el);
 }
 
-function requestForm({ employee, tipo, fecha, existing, onDone }) {
+function requestForm({ employee, tipo, fecha, existing, onDone, rh }) {   // rh = se abrió desde «Solicitudes a RH» del tablero
   const c = existing || {};
   const t = tipo || c.solicitud_lider || c.riesgo_tipo;
   const riesgo = !!RIESGO[t];
-  const label = RIESGO[t] || SOLICITUD_LIDER[t];
+  const label = (rh && SOL_RH[t]) || RIESGO[t] || SOLICITUD_LIDER[t];
   const f = [
-    { k: 'razon', label: 'Razón', type: 'textarea', req: true, full: true, val: c.hechos, hint: 'Qué pasó, solo hechos.' },
+    { k: 'razon', label: rh && t === 'cambio_equipo' ? 'Motivo del cambio' : 'Razón', type: 'textarea', req: true, full: true, val: c.hechos, hint: rh && t === 'cambio_equipo' ? 'Explica por qué debe cambiar de grupo.' : 'Qué pasó, solo hechos.' },
     { k: 'evidencia', label: 'Evidencias', type: 'textarea', full: true, val: c.evidencia, hint: 'Describe la evidencia (capturas, chats, reportes, testigos) y/o adjunta los archivos abajo.' },
     { k: 'fecha', label: 'Fecha (o desde)', type: 'date', req: true, val: c.fecha_hechos || fecha || todayMX(), max: todayMX() },
     { k: 'fecha_fin', label: 'Hasta (si fueron varios días)', type: 'date', val: c.fecha_fin || '', max: todayMX() },
@@ -4302,7 +5419,7 @@ function requestForm({ employee, tipo, fecha, existing, onDone }) {
   ];
   const isEdit = !!existing;
   // Cobranza: datos propios de cada solicitud (se agregan al texto que recibe Daniel)
-  const extra = !isEdit && !riesgo && esCobranza(employee.area_id) ? ({
+  const extra = !isEdit && !riesgo && (esCobranza(employee.area_id) || (rh && t === 'cambio_equipo')) ? ({
     acta: [{ k: 'x_conducta', label: 'Conducta que se solicita revisar', req: true, full: true }],
     carta: [{ k: 'x_incumplimiento', label: 'Incumplimiento', req: true, full: true }, { k: 'x_previas', label: 'Advertencias anteriores (si las hubo)', type: 'textarea', full: true, hint: 'Fechas y de qué fueron. Déjalo vacío si no hubo.' }],
     cambio_equipo: (() => { const gs = S.groups.filter((g) => g.active && g.area_id === employee.area_id && g.tipo !== 'lideres' && !g.es_bolsa && g.id !== employee.group_id);
@@ -4314,8 +5431,8 @@ function requestForm({ employee, tipo, fecha, existing, onDone }) {
   const fb = fileBox('evid_req');
   const m = modal({
     title: `${label} · ${fullName(employee)}`, wide: true,
-    body: `<div class="notice ${riesgo ? 'n-bad' : 'n-info'}">${riesgo ? 'Incidencia de riesgo: va directo a Daniel y Supervisión no la ve.' : isEdit ? 'Daniel la regresó con un comentario: complétala y reenvíala.' : 'La solicitud va directo a Daniel. Tú reportas hechos; la decisión la toma Daniel.'}</div>
-      ${t === 'baja' && !riesgo ? '<div class="notice n-warn" style="margin-top:8px">Es una <b>solicitud</b>: la persona sigue activa y en tu lista hasta que Daniel la revise y autorice. No se da de baja sola.</div>' : ''}
+    body: `<div class="notice ${riesgo ? 'n-bad' : 'n-info'}">${riesgo ? 'Incidencia de riesgo: va directo a Daniel y Supervisión no la ve.' : isEdit ? 'Daniel la regresó con un comentario: complétala y reenvíala.' : rh ? 'La solicitud llega a RH con folio. Registra los hechos, las fechas y las evidencias.' + (['acta', 'carta'].includes(t) ? ' RH elige el motivo definitivo al generar el documento.' : '') : 'La solicitud va directo a Daniel. Tú reportas hechos; la decisión la toma Daniel.'}</div>
+      ${t === 'baja' && !riesgo ? `<div class="notice n-warn" style="margin-top:8px">Es una <b>solicitud</b>, no una baja: ${CFG.bajaSinEquipo ? 'la persona pasa a <b>Sin equipo</b> y sigue activa mientras se revisa. Si se rechaza, regresa sola a su equipo.' : 'la persona sigue activa y en su equipo mientras se revisa.'}</div>` : ''}
       ${motivoBaja.length ? fieldsHtml(motivoBaja) + '<div class="notice n-warn" style="margin:-2px 0 2px">El motivo queda como <b>reportado</b>: RH revisa la evidencia antes de resolver; no es una causal legal automática ni ejecuta la rescisión.</div>' : ''}${extra.length ? fieldsHtml(extra) : ''}${fieldsHtml(f.slice(0, 2))}${fb.html}${fieldsHtml(f.slice(2))}${isEdit ? fieldsHtml([{ k: 'comentario', label: 'Qué corregiste', full: true }]) : ''}`,
     actions: [{ label: 'Cancelar' }, { label: isEdit ? 'Reenviar a Daniel' : riesgo ? 'Enviar a Daniel' : 'Enviar solicitud', cls: riesgo ? 'danger solid' : 'primary', run: async ({ el, btn }) => {
       const v = readFields(el, f);
@@ -4333,15 +5450,24 @@ function requestForm({ employee, tipo, fecha, existing, onDone }) {
       if (v.fecha_fin && v.fecha_fin < v.fecha) throw new Error('La fecha final es anterior a la inicial.');
       const args = { p_razon: v.razon, p_evidencia: v.evidencia, p_fecha: v.fecha, p_fecha_fin: v.fecha_fin, p_hora_inicio: v.hora_inicio, p_hora_fin: v.hora_fin };
       let id = c.id;
+      if (rh && t === 'baja') { const ya = await bajaActiva(employee.id); if (ya) throw new Error(ya); }
       if (isEdit) await rpc('case_request_resubmit', { p_id: c.id, ...args, p_comentario: readFields(el, [{ k: 'comentario' }]).comentario });
       else { const r = await rpc('case_request', { p_employee: employee.id, p_tipo: t, ...args }); id = Array.isArray(r) ? r[0] : r; }
       // El caso ya quedó registrado: un archivo que falle no debe repetir el envío
       const failed = fb.files.length ? await uploadEvidence(id, fb.files, (i, n) => { btn.textContent = `Subiendo archivo ${i} de ${n}…`; }) : [];
-      onDone && onDone();
+      onDone && onDone(id);
       if (failed.length) toast(`Se envió, pero no se subieron: ${failed.join('; ')}. Agrégalos desde Casos.`, true);
     } }]
   });
   fb.wire(m.el);
+}
+// Solicitudes formales del tablero: solo estas cuatro
+const SOL_RH = { acta: 'Acta administrativa', carta: 'Carta de advertencia', baja: 'Baja', cambio_equipo: 'Cambio de grupo' };
+// Texto si la persona ya tiene una solicitud de baja sin cerrar (solo ve lo que el rol puede leer)
+async function bajaActiva(emp) {
+  const [cs, rs] = await Promise.all([db('cases').select('folio').eq('employee_id', emp).eq('solicitud_lider', 'baja').neq('status', 'cerrado').limit(1).get(),
+    db('retiros_lista').select('id').eq('employee_id', emp).eq('estado', 'pendiente').limit(1).get()]);
+  return cs.length ? `Ya tiene una solicitud de baja activa (#${cs[0].folio}).` : rs.length ? 'Ya tiene un retiro de la lista pendiente de resolver.' : '';
 }
 const caseType = (c) => c.riesgo_tipo ? RIESGO[c.riesgo_tipo] : c.solicitud_lider ? SOLICITUD_LIDER[c.solicitud_lider] : (c.kind === 'grave' ? 'Riesgo' : 'Incidencia');
 const caseDates = (c) => fmtDate(c.fecha_hechos) + (c.fecha_fin && c.fecha_fin !== c.fecha_hechos ? ' al ' + fmtDate(c.fecha_fin) : '');
@@ -4378,27 +5504,30 @@ function caseForm({ employee, fecha, existing, onDone }) {
 }
 
 const CS = { tab: 'por_atender', q: '', cases: null, empById: null, docByCase: {}, fArea: '', fEquipo: '', fMes: '', fQuin: '', fTipo: '', fAtn: '', fDoc: '' };
-const CASO_DOCST = { generado: ['Documento generado', 'b-acc'], entregado: ['Entregado · pend. firma', 'b-warn'], firmado: ['Firma recibida', 'b-ok'], negativa: ['Negativa de firma', 'b-bad'], pendiente: ['Documento pendiente', 'b-warn'], ninguno: ['Sin documento', 'b-mut'], cerrado: ['Caso cerrado', 'b-mut'] };
+const CASO_DOCST = { generado: ['Documento emitido', 'b-ok'], firmado: ['Firmado (histórico)', 'b-ok'], negativa: ['Negativa (histórico)', 'b-mut'], pendiente: ['Por emitir', 'b-warn'], ninguno: ['Sin documento', 'b-mut'], cerrado: ['Caso cerrado', 'b-mut'] };
 function caseDocKey(c) {
   if (c.status === 'cerrado') return 'cerrado';
   const ds = (CS.docByCase || {})[c.id] || []; const have = (s) => ds.some((d) => d.estado === s);
   if (have('firmado')) return 'firmado';
   if (have('negativa')) return 'negativa';
-  if (have('con_lider')) return 'entregado';
-  if (have('emitido')) return 'generado';
+  if (have('con_lider') || have('emitido')) return 'generado';
   if (c.status === 'decidido' && CASE_DOC[c.decision]) return 'pendiente';
   return 'ninguno';
 }
 const caseDocBadge = (c) => { const x = CASO_DOCST[caseDocKey(c)]; return `<span class="badge ${x[1]}">${x[0]}</span>`; };
 function casoBandeja(c) {
   if (c.status === 'cerrado') return 'cerrados';
-  const k = caseDocKey(c);
-  if (c.status === 'decidido' && (k === 'entregado' || k === 'generado' || k === 'pendiente')) return 'en_espera';
-  return 'por_atender';
+  return c.status === 'decidido' ? 'en_espera' : 'por_atender';
 }
 const casoTipoKey = (c) => c.riesgo_tipo ? 'riesgo' : (c.solicitud_lider || (c.kind === 'grave' ? 'riesgo' : 'incidencia'));
 // Carga los datos del módulo UNA sola vez (al entrar o tras una acción que cambie datos).
 // Buscar y cambiar de pestaña ya no vuelven a consultar: solo re-filtran en memoria y re-pintan la lista.
+// El líder deja de ver la ficha de quien salió de su equipo; en sus propios casos conserva solo nombre y número
+async function personasDeMisCasos(cases) {
+  if (!is('tl') || !cases.length) return {};
+  const ns = Object.fromEntries((CFG.bajaSinEquipo ? await rpc('mis_casos_personas').catch(() => []) : []).map((x) => [x.employee_id, x]));
+  return Object.fromEntries(cases.filter((c) => ns[c.employee_id]).map((c) => [c.employee_id, { id: c.employee_id, nombre: ns[c.employee_id].nombre, num_empleado: ns[c.employee_id].num_empleado, area_id: c.area_id, group_id: c.group_id }]));
+}
 async function viewCasos() {
   if (S.view === 'expediente' && EXP.id) return viewExpediente(EXP.id);
   // Opt 4: solo las columnas que usan el listado, la búsqueda, los filtros y pendingForMe (no las 31 de la tabla).
@@ -4407,6 +5536,7 @@ async function viewCasos() {
     db('employees').select('id,nombre,apellido_paterno,apellido_materno,num_empleado,area_id,group_id,status,puesto,fecha_ingreso').get()
   ]);
   CS.cases = cases; CS.empById = Object.fromEntries(emps.map((e) => [e.id, e]));
+  Object.assign(CS.empById, await personasDeMisCasos(cases.filter((c) => !CS.empById[c.employee_id])));
   // Estado documental por caso: documentos de los casos abiertos (los cerrados no lo necesitan)
   CS.docByCase = {};
   const openIds = cases.filter((c) => c.status !== 'cerrado').map((c) => c.id);
@@ -4415,7 +5545,7 @@ async function viewCasos() {
 }
 // Opt 1 y 2: arma la pantalla desde memoria (CS.cases / CS.empById). No consulta al servidor.
 function renderCasos() {
-  const v = $('#view'); if (!v) return;
+  const v = $('#view'); if (!v || S.view !== 'casos') return;   // la respuesta pudo llegar cuando ya se está en otra pantalla
   const cases = CS.cases || [];
   const byB = { por_atender: 0, en_espera: 0, cerrados: 0, todos: cases.length };
   cases.forEach((c) => { byB[casoBandeja(c)]++; });
@@ -4426,9 +5556,9 @@ function renderCasos() {
   const MES = ['', 'ene', 'feb', 'mar', 'abr', 'may', 'jun', 'jul', 'ago', 'sep', 'oct', 'nov', 'dic'];
   const mesLbl = (m) => MES[+m.slice(5, 7)] + ' ' + m.slice(0, 4);
   const selF = (k, ph, opts) => `<select class="inp" id="${k}" style="min-height:38px"><option value="">${ph}</option>${opts.map((o) => `<option value="${esc(o[0])}"${CS[k] === o[0] ? ' selected' : ''}>${esc(o[1])}</option>`).join('')}</select>`;
-  const bdef = [['por_atender', 'Por atender'], ['en_espera', 'En espera'], ['cerrados', 'Cerrados'], ['todos', 'Todos']];
+  const bdef = [['por_atender', 'Por atender'], ['en_espera', 'Con decisión'], ['cerrados', 'Cerrados'], ['todos', 'Todos']];
   const bc = 'display:flex;flex-direction:column;gap:2px;border:1px solid var(--line2);background:#fff;border-radius:11px;padding:9px 16px;cursor:pointer;min-width:112px';
-  v.innerHTML = `<div class="pagehead"><div><h1>Casos</h1><div class="muted small">${byB.por_atender} por atender · ${byB.en_espera} en espera de firma · ${byB.cerrados} cerrados</div></div></div>
+  v.innerHTML = `<div class="pagehead"><div><h1>Casos</h1><div class="muted small">${byB.por_atender} por atender · ${byB.en_espera} con decisión, sin cerrar · ${byB.cerrados} cerrados</div></div></div>
     <div class="row" style="gap:8px">${bdef.map(([k, l]) => `<button type="button" data-ct="${k}" style="${bc}${CS.tab === k ? ';border-color:var(--accent);background:var(--accent-t)' : ''}"><b style="font-size:21px;font-family:var(--mono);line-height:1">${byB[k]}</b><span class="small" style="font-weight:600;color:${CS.tab === k ? 'var(--accent-d)' : 'var(--muted)'}">${l}</span></button>`).join('')}</div>
     <div class="card pad" style="display:flex;flex-direction:column;gap:10px;margin:12px 0">
       <div class="row">
@@ -4438,7 +5568,7 @@ function renderCasos() {
         ${selF('fQuin', 'Todas las quincenas', [['q1', '1.ª quincena'], ['q2', '2.ª quincena']])}
         ${selF('fTipo', 'Todos los tipos', [['acta', 'Acta administrativa'], ['carta', 'Carta de advertencia'], ['cambio_equipo', 'Cambio de equipo'], ['baja', 'Baja'], ['riesgo', 'Riesgo'], ['incidencia', 'Incidencia']])}
         ${selF('fAtn', 'Estado de atención', Object.keys(CASE_ST).map((k) => [k, CASE_ST[k][0]]))}
-        ${selF('fDoc', 'Estado documental', ['generado', 'entregado', 'firmado', 'negativa', 'pendiente', 'ninguno'].map((k) => [k, CASO_DOCST[k][0]]))}
+        ${selF('fDoc', 'Estado documental', ['generado', 'pendiente', 'ninguno', 'firmado', 'negativa'].map((k) => [k, CASO_DOCST[k][0]]))}
       </div>
       <input class="inp" id="cq" type="search" placeholder="Buscar por nombre, folio o hechos" value="${esc(CS.q)}" aria-label="Buscar casos">
     </div>
@@ -4529,7 +5659,7 @@ async function openCase(id, base) {
   // El caso COMPLETO recién leído manda y revalida el acceso del servidor: si ya no es visible, no se abre.
   const c = full && full[0];
   if (!c) return toast('Caso no encontrado o sin permiso', true);
-  const emp = empRes && empRes[0];
+  const emp = (empRes && empRes[0]) || (await personasDeMisCasos([c]))[c.employee_id];
   const faltas = att.filter((a) => a.status === 'falta').length, retardos = att.filter((a) => a.status === 'retardo').length;
   const noCorr = corr.filter((x) => x.resultado === 'no_corrigio').length;
   const kv = (rows) => `<div class="kv">${rows.filter((r) => r[1] != null && r[1] !== '').map(([k, val]) => `<span>${esc(k)}</span><span>${esc(val)}</span>`).join('')}</div>`;
@@ -4560,14 +5690,16 @@ async function openCase(id, base) {
   if (c.status === 'regresado' && (c.created_by === S.me.id || is('developer'))) actions.push({ label: 'Completar y reenviar', cls: 'primary', run: () => { setTimeout(() => (c.solicitud_lider || c.riesgo_tipo ? requestForm : caseForm)({ employee: emp, existing: c, onDone: () => { toast('Reenviado a Daniel'); reload(); } }), 0); } });
   if (['en_validacion', 'en_rh', 'en_decision'].includes(c.status) && is('developer')) actions.push({ label: 'Regresar al líder', cls: 'danger', run: () => { setTimeout(() => simpleCaseAction('Regresar al líder', [{ k: 'c', label: 'Qué falta para completar el caso', type: 'textarea', req: true, full: true }], (v) => rpc('case_return', { p_id: c.id, p_comentario: v.c }), reload), 0); } });
   if (['en_validacion', 'en_rh', 'en_decision'].includes(c.status) && is('developer')) actions.push({ label: 'Decidir', cls: 'primary', run: () => { setTimeout(() => simpleCaseAction('Decisión', [
-    { k: 'd', label: 'Medida', type: 'select', req: true, val: c.propuesta || '', options: [['', 'Elegir…'], ...Object.entries(MEDIDAS)], hint: 'Acta, advertencia o rescisión: genera el documento y el caso se cierra solo al registrarse firmado o con negativa. Las demás medidas cierran el caso al decidir.' },
+    { k: 'd', label: 'Medida', type: 'select', req: true, val: c.propuesta || '', options: [['', 'Elegir…'], ...Object.entries(MEDIDAS)], hint: 'Acta o advertencia: el caso se cierra solo al emitir el documento. Terminación: emite el documento y registra la baja en su ficha. Las demás medidas cierran el caso al decidir.' },
     { k: 'n', label: 'Nota / resultado', type: 'textarea', full: true }], async (v) => {
+      if (((c.solicitud_lider === 'baja' && v.d !== 'terminacion') || (c.solicitud_lider === 'cambio_equipo' && v.d === 'sin_medida')) && !v.n) throw new Error('Escribe la justificación del rechazo en Nota / resultado.');
       await rpc('case_decide', { p_id: c.id, p_decision: v.d, p_nota: v.n });
-      if (CASE_DOC[v.d] && emp && emp.status === 'activo') setTimeout(() => docForm({ tipo: CASE_DOC[v.d], employee: emp, caseRow: { ...c, decision: v.d, status: 'decidido' } }), 0);
-    }, reload), 0); } });
+      if (CASE_DOC[v.d] && emp && emp.status === 'activo') setTimeout(() => docDeCaso(emp, { ...c, decision: v.d, status: 'decidido' }), 0);
+    }, reload, c.solicitud_lider === 'baja' ? 'Terminación acepta la solicitud: no da de baja por sí sola, sigue el documento que elijas. Para rechazarla elige Sin medida y escribe la justificación.'
+      : c.solicitud_lider === 'cambio_equipo' ? 'Aceptar aquí no mueve a la persona: aplica el cambio en su ficha. Para rechazar elige Sin medida y escribe la justificación.' : null), 0); } });
   if (c.status === 'decidido' && is('developer')) actions.push({ label: 'Cerrar caso', cls: 'primary', run: () => { setTimeout(() => simpleCaseAction('Cerrar caso', [{ k: 'r', label: 'Resultado que se comunica a Marketing', type: 'textarea', req: true, full: true, hint: 'Solo lo necesario para operar: cambio de equipo, periodo de seguimiento o baja.' }], (v) => rpc('case_close', { p_id: c.id, p_resultado: v.r }), reload,
-    c.decision === 'terminacion' ? 'Genera el aviso de rescisión desde este caso: al registrarse firmado o con negativa, la baja se aplica sola.' : null), 0); } });
-  if (is('developer') && ['decidido', 'cerrado'].includes(c.status) && CASE_DOC[c.decision] && emp && emp.status === 'activo') actions.push({ label: 'Generar ' + DOC_TIPOS[CASE_DOC[c.decision]].label.toLowerCase(), cls: 'primary', run: () => { setTimeout(() => docForm({ tipo: CASE_DOC[c.decision], employee: emp, caseRow: c }), 0); } });
+    c.decision === 'terminacion' ? 'Cerrar el caso no da de baja a la persona. La baja se registra en su ficha.' : null), 0); } });
+  if (is('developer') && ['decidido', 'cerrado'].includes(c.status) && CASE_DOC[c.decision] && emp && emp.status === 'activo') actions.push({ label: esBajaAceptada(c) ? 'Generar documento de baja' : 'Generar ' + DOC_TIPOS[CASE_DOC[c.decision]].label.toLowerCase(), cls: 'primary', run: () => { setTimeout(() => docDeCaso(emp, c), 0); } });
   if (is('developer')) actions.push({ label: 'Ver ficha laboral', run: () => { setTimeout(() => openEmployee(c.employee_id), 0); } });
   if (is('developer')) actions.push({ label: 'Eliminar caso', cls: 'danger', run: () => { setTimeout(() => deleteCaseForm(c, emp, files, cdocs, () => { $$('.modal-bg').forEach((x) => x.remove()); reload(); }), 0); } });
   const cm = modal({ title: `Caso #${c.folio} · ${fullName(emp)}`, body, actions, wide: true });
@@ -4582,6 +5714,14 @@ async function openCase(id, base) {
       const img = $('img.thumb', a); if (img) img.src = url;
     } catch (e) { a.classList.add('err'); a.title = e.message; }
   });
+}
+// Una baja solicitada por el líder no define el tipo de terminación: RH elige el documento
+const esBajaAceptada = (c) => c.solicitud_lider === 'baja' && c.decision === 'terminacion';
+function docDeCaso(emp, c) {
+  if (!esBajaAceptada(c)) return docForm({ tipo: CASE_DOC[c.decision], employee: emp, caseRow: c });
+  const rep = (String(c.hechos || '').match(/^Motivo reportado: (.+)/) || [])[1];
+  const m = modal({ title: 'Documento de baja · ' + fullName(emp), body: `<div class="notice n-info">${rep ? `El líder reportó: <b>${esc(rep)}</b>. ` : ''}Es solo lo reportado; elige el documento según lo que RH determinó.</div><div class="req-list">${['renuncia', 'rescision', 'convenio'].map((k) => `<button type="button" class="req-row" data-dt="${k}"><span class="grow"><b>${esc(DOC_TIPOS[k].label)}</b><br><span class="small muted">${esc(DOC_TIPOS[k].desc)}</span></span><span class="go" aria-hidden="true">›</span></button>`).join('')}</div>`, actions: [{ label: 'Después' }] });
+  $$('[data-dt]', m.el).forEach((b) => b.onclick = () => { m.close(); docForm({ tipo: b.dataset.dt, employee: emp, caseRow: c }); });
 }
 function simpleCaseAction(title, fields, run, done, note) {
   modal({ title, body: (note ? `<div class="notice n-info">${esc(note)}</div>` : '') + fieldsHtml(fields), actions: [{ label: 'Cancelar' }, { label: 'Confirmar', cls: 'primary', run: async ({ el }) => { await run(readFields(el, fields)); toast('Listo'); done(); } }] });
@@ -4601,14 +5741,15 @@ function validateForm(c, done) {
 
 // ───────────────────────── Documentos laborales ─────────────────────────
 // Actas, cartas de advertencia, renuncias, avisos de rescisión (despido), convenios de terminación y constancias de baja.
-// Solo Daniel genera. Actas y cartas se envían al líder para entregar; el líder sube la copia firmada o registra la negativa.
-// Renuncia, convenio y rescisión firmados (o rescisión con negativa) → la base de datos da de baja al trabajador.
+// Solo emisión: RH genera el documento y aquí queda su registro (folio, fecha, autor y texto congelado) ligado al expediente.
+// No se pide devolver ni subir copias firmadas. Emitir un documento de baja no da de baja: la baja se registra en la ficha.
+// «firmado» y «negativa» son estados históricos: se siguen consultando, pero ya no hay forma de capturarlos desde la app.
 const EMPRESA = CFG.empresa || 'CRP COMUNICACIONES S.A. DE C.V.';
 const DOC_BUCKET = 'documentos';
 const DOC_TIPOS = {
-  acta: { label: 'Acta administrativa', code: 'ACT', grupo: 'Disciplinarios', desc: 'Hechos, manifestación del trabajador y firmas. La entrega el líder.' },
-  advertencia: { label: 'Carta de advertencia', code: 'ADV', grupo: 'Disciplinarios', desc: 'Advertencia formal con acción correctiva y seguimiento. La entrega el líder.' },
-  renuncia: { label: 'Renuncia voluntaria', code: 'REN', grupo: 'Bajas', desc: 'Manifestación libre de separación. Firmada, da de baja al trabajador.' },
+  acta: { label: 'Acta administrativa', code: 'ACT', grupo: 'Disciplinarios', desc: 'Hechos, manifestación del trabajador y firmas.' },
+  advertencia: { label: 'Carta de advertencia', code: 'ADV', grupo: 'Disciplinarios', desc: 'Advertencia formal con acción correctiva y seguimiento.' },
+  renuncia: { label: 'Renuncia voluntaria', code: 'REN', grupo: 'Bajas', desc: 'Manifestación libre de separación.' },
   rescision: { label: 'Aviso de rescisión', code: 'RES', grupo: 'Bajas', desc: 'Despido con causal del art. 47 LFT, hechos, fechas y antecedentes.' },
   convenio: { label: 'Convenio de terminación', code: 'CNV', grupo: 'Bajas', desc: 'Acuerdo de terminación por mutuo consentimiento (art. 53-I LFT).' },
   constancia_baja: { label: 'Constancia de baja', code: 'BAJ', grupo: 'Bajas', desc: 'Cierre administrativo de la baja, ligado al documento que la origina.' },
@@ -4637,7 +5778,7 @@ const cobV3 = (d) => d.tipo === 'contrato' && /cobran/i.test((d.snapshot || {}).
 const edadAl = (n, f) => { if (!n) return ''; const [y, m, d] = String(n).slice(0, 10).split('-').map(Number); const [ty, tm, td] = String(f || todayMX()).slice(0, 10).split('-').map(Number); return ty - y - ((tm < m || (tm === m && td < d)) ? 1 : 0); };
 const docTipoBadge = (t) => t.grupo === 'Bajas' ? 'b-bad' : t.grupo === 'Contratación' || t.grupo === 'Constancias' ? 'b-ok' : t.grupo === 'Finiquitos' ? 'b-warn' : 'b-acc';
 const DOC_LIDER = ['acta', 'advertencia'];
-const DOC_ST = { emitido: ['Emitido', 'b-acc'], con_lider: ['Con el líder', 'b-warn'], firmado: ['Firmado', 'b-ok'], negativa: ['Negativa de firma', 'b-bad'], anulado: ['Anulado', 'b-mut'] };
+const DOC_ST = { emitido: ['Emitido', 'b-acc'], con_lider: ['Emitido', 'b-acc'], firmado: ['Firmado', 'b-ok'], negativa: ['Negativa de firma', 'b-mut'], anulado: ['Anulado', 'b-mut'] };
 const docBadge = (s) => `<span class="badge ${DOC_ST[s][1]}">${DOC_ST[s][0]}</span>`;
 const docFolio = (d) => d.folio ? `${DOC_TIPOS[d.tipo].code}-${String(d.folio).padStart(4, '0')}` : 'BORRADOR';
 const MESES = ['enero', 'febrero', 'marzo', 'abril', 'mayo', 'junio', 'julio', 'agosto', 'septiembre', 'octubre', 'noviembre', 'diciembre'];
@@ -5309,8 +6450,7 @@ async function shareDoc(d, extra, getFile) {
 }
 
 // ── Vista ──
-const DS = { tab: null, q: '', tipo: '' };
-const docPending = (d) => is('developer') ? d.estado === 'emitido' && !DOC_CONST.includes(d.tipo) : is('tl', 'supervisor') ? d.estado === 'con_lider' : false;
+const DS = { q: '', tipo: '' };
 async function viewDocumentos() {
   if (S.view === 'expediente' && EXP.id) return viewExpediente(EXP.id);
   const v = $('#view');
@@ -5318,41 +6458,23 @@ async function viewDocumentos() {
     db('documents').select('id,folio,tipo,employee_id,area_id,group_id,case_id,fecha,estado,snapshot,enviado_at,entregado_at,baja_aplicada').order('created_at', false).getAll(),
     db('employees').select('id,nombre,apellido_paterno,apellido_materno,num_empleado,puesto,area_id,group_id,status,fecha_ingreso').get()
   ]);
-  const pend = docs.filter(docPending);
-  if (!DS.tab) DS.tab = pend.length ? 'pend' : 'all';
   const q = norm(DS.q);
-  const rows = (DS.tab === 'pend' ? pend : docs).filter((d) => (!DS.tipo || d.tipo === DS.tipo) && (!q || norm(`${d.snapshot.nombre} ${docFolio(d)} ${d.snapshot.num}`).includes(q)));
-  const pendLabel = is('developer') ? 'Por firmar' : 'Por entregar';
-  v.innerHTML = `<div class="pagehead"><div><h1>Documentos</h1><div class="muted small">${is('developer') ? `${pend.length} emitidos sin firma · ${docs.filter((d) => d.estado === 'con_lider').length} con el líder` : is('tl', 'supervisor') ? `${pend.length} por entregar` : `${docs.length} documentos`}</div></div>
-      <div class="row" style="gap:8px">${is('developer') ? '<button class="btn" id="zipall" title="ZIP con todos los documentos, copias firmadas e índice">Respaldo ZIP</button><button class="btn primary" id="newdoc">+ Nuevo documento</button>' : is('rh_general', 'rh_area') ? '<button class="btn primary" id="newdoc">+ Nuevo documento</button>' : !is('developer') && can('doc.finiquito') && is('nomina', 'director', 'supervisor') ? '<button class="btn primary" id="newdoc">+ Finiquito / liquidación</button>' : ''}</div></div>
+  const rows = docs.filter((d) => (!DS.tipo || d.tipo === DS.tipo) && (!q || norm(`${d.snapshot.nombre} ${docFolio(d)} ${d.snapshot.num}`).includes(q)));
+  v.innerHTML = `<div class="pagehead"><div><h1>Documentos</h1><div class="muted small">${docs.length} documento${docs.length === 1 ? '' : 's'} emitido${docs.length === 1 ? '' : 's'}</div></div>
+      <div class="row" style="gap:8px">${is('developer') ? '<button class="btn" id="zipall" title="ZIP con todos los documentos, las copias firmadas históricas y un índice">Respaldo ZIP</button><button class="btn primary" id="newdoc">+ Nuevo documento</button>' : is('rh_general', 'rh_area') ? '<button class="btn primary" id="newdoc">+ Nuevo documento</button>' : !is('developer') && can('doc.finiquito') && is('nomina', 'director', 'supervisor') ? '<button class="btn primary" id="newdoc">+ Finiquito / liquidación</button>' : ''}</div></div>
     <div class="card pad" style="display:flex;flex-direction:column;gap:10px;margin-bottom:12px">
-      ${is('developer', 'tl', 'supervisor') ? `<div class="seg" role="group" aria-label="Filtro"><button type="button" data-dt="pend" class="${DS.tab === 'pend' ? 'on' : ''}">${pendLabel} (${pend.length})</button><button type="button" data-dt="all" class="${DS.tab === 'all' ? 'on' : ''}">Todos</button></div>` : ''}
       <div class="row" style="gap:8px"><input class="inp grow" id="dq" type="search" placeholder="Buscar por nombre, número o folio" value="${esc(DS.q)}" aria-label="Buscar documentos">
       <select class="inp" id="dtipo" aria-label="Tipo" style="max-width:220px"><option value="">Todos los tipos</option>${Object.entries(DOC_TIPOS).map(([k, t]) => `<option value="${k}"${DS.tipo === k ? ' selected' : ''}>${esc(t.label)}</option>`).join('')}</select></div>
     </div>
-    ${is('tl', 'supervisor') && DS.tab === 'pend' && pend.length ? '<div class="notice n-info" style="margin-bottom:10px">Imprime el documento, entrégalo a la persona y sube la foto o PDF de la hoja firmada. Si se niega a firmar, regístralo con los nombres de quienes estuvieron presentes.</div>' : ''}
     <div class="list">${rows.length ? rows.map((d) => `<button type="button" class="item" data-doc="${d.id}">
       <span class="mono small muted" style="width:72px">${esc(docFolio(d))}</span>
       <span class="grow"><span class="nm">${esc(d.snapshot.nombre || '—')}</span> <span class="badge ${docTipoBadge(DOC_TIPOS[d.tipo])}">${esc(DOC_TIPOS[d.tipo].label)}</span><br><span class="small muted">${fmtDate(d.fecha)} · ${esc(areaName(d.area_id))}${d.group_id ? ' · ' + esc(groupName(d.group_id)) : ''}${d.baja_aplicada ? ' · baja aplicada' : ''}</span></span>
-      ${docBadge(d.estado)}</button>`).join('') : `<div class="card empty">${DS.tab === 'pend' ? 'Nada pendiente.' : 'Sin documentos.'}</div>`}</div>`;
-  $$('[data-dt]').forEach((b) => b.onclick = () => { DS.tab = b.dataset.dt; viewDocumentos(); });
+      ${docBadge(d.estado)}</button>`).join('') : `<div class="card empty">Sin documentos.</div>`}</div>`;
   $('#dtipo').onchange = (e) => { DS.tipo = e.target.value; viewDocumentos(); };
   $('#dq').oninput = (e) => { DS.q = e.target.value; clearTimeout(viewDocumentos._t); viewDocumentos._t = setTimeout(() => viewDocumentos().then(() => { const i = $('#dq'); if (i) { i.focus(); i.setSelectionRange(i.value.length, i.value.length); } }), 300); };
   $$('[data-doc]').forEach((b) => b.onclick = () => openDocument(b.dataset.doc));
   const nb = $('#newdoc'); if (nb) nb.onclick = () => newDocPicker({ emps });
   const zb = $('#zipall'); if (zb) zb.onclick = async () => { zb.disabled = true; try { await exportDocsZip({ titulo: 'Respaldo documentos' }, zb); } catch (e) { toast(e.message, true); } finally { zb.disabled = false; zb.textContent = 'Respaldo ZIP'; } };
-  updateDocBadge(pend.length);
-}
-function updateDocBadge(n) {
-  $$('[data-v="documentos"]').forEach((a) => {
-    let b = a.querySelector('.cnt'); if (!b) { b = document.createElement('span'); b.className = 'cnt badge b-bad'; b.style.marginLeft = 'auto'; a.appendChild(b); }
-    b.textContent = n; b.style.display = n ? '' : 'none';
-  });
-  refreshMoreBadge();
-}
-async function refreshDocBadge() {
-  if (!VIEWS.documentos || !VIEWS.documentos.roles.includes(role()) || !is('developer', 'tl', 'supervisor')) return;
-  try { const ds = await db('documents').select('id,estado,tipo').in('estado', ['emitido', 'con_lider']).get(); updateDocBadge(ds.filter(docPending).length); } catch { /* sin conexión */ }
 }
 
 // Paso 1: tipo de documento · Paso 2: trabajador · Paso 3: formato
@@ -5381,7 +6503,7 @@ async function pickEmployee({ tipo, emps, employee, caseRow }) {
   $('#pq', m.el).oninput = draw; draw();
 }
 
-// Formulario del documento (nuevo o edición mientras no esté firmado)
+// Formulario del documento (nuevo o edición)
 async function docForm({ tipo, employee, caseRow, existing, bundle }) {
   if (DOC_FIN.includes(tipo)) return finDocForm({ tipo, employee, existing });
   const e = employee;
@@ -5462,7 +6584,14 @@ async function docForm({ tipo, employee, caseRow, existing, bundle }) {
           setTimeout(() => firmaPanel(e, { gen: true }), 0);
           return;
         }
-        toast(existing ? 'Documento actualizado' : 'Documento generado');
+        let cierre = '';
+        // Al emitir el acta o la carta de un caso, el caso se cierra con su folio. Las bajas siguen su propio procedimiento.
+        if (!existing && caseRow && caseRow.status === 'decidido' && DOC_LIDER.includes(tipo)) {
+          const [n] = await db('documents').select('id,tipo,folio').eq('id', id).get().catch(() => []);
+          try { await rpc('case_close', { p_id: caseRow.id, p_resultado: 'Documento emitido' + (n ? ': ' + docFolio(n) : '') }); cierre = ` · caso #${caseRow.folio} cerrado`; } catch (er) { cierre = ` · el caso #${caseRow.folio} sigue abierto: ${er.message}`; }
+          if (S.view === 'casos') viewCasos().catch(() => {});
+        }
+        toast((existing ? 'Documento actualizado' : 'Documento emitido') + cierre);
         if (S.view === 'documentos') viewDocumentos().catch(() => {});
         setTimeout(() => openDocument(id), 0);
       } }] });
@@ -5690,6 +6819,17 @@ function finConceptosTabla(x) {
 }
 const huella = (n) => `<div style="display:grid;grid-template-columns:1fr 130px;gap:30px;margin-top:50px;align-items:end;page-break-inside:avoid"><div style="border-top:1px solid #222;padding-top:6px;text-align:center">${esc(n)}<br><span style="font-size:8.5pt">Nombre y firma de la persona trabajadora</span></div><div style="border:1px solid #999;height:110px;text-align:center;font-size:8pt;color:#666;padding-top:94px;box-sizing:border-box">Huella digital</div></div>`;
 
+// Monto del convenio: emitirlo no basta. Dirección o Administrador lo autoriza y otra persona lo valida; solo entonces llega al finiquito.
+const CM_EST = { firmado: ['n-info', 'Convenio con copia firmada: su monto cuenta en el finiquito.'], sin_autorizar: ['n-warn', 'El monto no está autorizado, así que no se usa en el finiquito.'], cambio: ['n-warn', 'El monto cambió después de autorizarlo. Hay que autorizarlo otra vez.'], autorizado: ['n-warn', 'Monto autorizado. Falta que otra persona lo valide para usarlo en el finiquito.'], validado: ['n-info', 'Monto autorizado y validado: se usa como referencia en el finiquito.'] };
+function convenioMontoHtml(c) {
+  const e = CM_EST[c.estado]; if (!e) return '';
+  return `<div class="notice ${e[0]}"><b>${money(c.monto || 0)}</b> · ${e[1]}${c.autorizo && c.estado !== 'firmado' ? `<br><span class="small">Autorizó ${esc(c.autorizo)} ${fmtDateTime(c.autorizado_at)}${c.valido ? ` · validó ${esc(c.valido)} ${fmtDateTime(c.validado_at)}` : ''}</span>` : ''}
+    <div class="row" style="gap:6px;margin-top:6px">${[['autorizar', 'Autorizar monto'], ['validar', 'Validar monto'], ['retirar', 'Retirar autorización']].filter(([k]) => c['puede_' + k]).map(([k, t]) => `<button type="button" class="btn sm${k === 'retirar' ? ' danger' : ' primary'}" data-cm="${k}">${t}</button>`).join('')}</div></div>`;
+}
+function convenioMontoForm(id, acc, c, done) {
+  const f = acc === 'retirar' ? [{ k: 'motivo', label: 'Motivo', type: 'textarea', req: true, full: true }] : [{ k: 'monto', label: 'Escribe el monto para confirmarlo', type: 'number', req: true, full: true, hint: 'Debe coincidir con el del convenio.' }];
+  modal({ title: { autorizar: 'Autorizar monto', validar: 'Validar monto', retirar: 'Retirar autorización' }[acc], body: `<div class="muted">Monto del convenio: <b>${money(c.monto || 0)}</b></div>${fieldsHtml(f)}`, actions: [{ label: 'Cancelar' }, { label: 'Confirmar', cls: 'primary', run: async ({ el }) => { const v = readFields(el, f); await rpc('convenio_monto_accion', { p_doc: id, p_accion: acc, p_monto: v.monto || null, p_motivo: v.motivo || null }); toast('Listo'); done(); } }] });
+}
 async function docFileUrl(path) { return storageUrl(DOC_BUCKET, path); }
 
 async function openDocument(id) {
@@ -5697,14 +6837,13 @@ async function openDocument(id) {
   if (!d) return toast('Documento no encontrado o sin permiso', true);
   const extra = await docExtra(d);
   const s = d.snapshot || {}, t = DOC_TIPOS[d.tipo];
+  const cm = d.tipo === 'convenio' ? await rpc('convenio_monto_estado', { p_doc: d.id }).catch(() => null) : null;
   const g = S.groups.find((x) => x.id === d.group_id) || {};
   const responsable = g.tipo === 'lideres' || !g.tl_id ? 'Supervisión del área' : profName(g.tl_id);
   const fin = DOC_FIN.includes(d.tipo) && canDocFin(d.area_id);
-  const canDeliver = (d.estado === 'con_lider' && (is('developer') || (is('tl') && g.tl_id === S.me.id) || (is('supervisor') && S.myAreas.includes(d.area_id))))
-    || (d.estado === 'emitido' && DOC_CONTRATA.includes(d.tipo) && is('rh_general', 'rh_area') && S.myAreas.includes(d.area_id))
-    || (fin && d.estado === 'emitido');
   const kv = [['Persona', `${s.nombre || '—'} · ${s.num || 's/n'}`], ['Área / equipo', `${areaName(d.area_id)}${d.group_id ? ' · ' + groupName(d.group_id) : ''}`], ['Fecha', fmtDate(d.fecha)],
-    d.enviado_at ? ['Enviado al líder', `${fmtDateTime(d.enviado_at)} · entrega: ${responsable}`] : null,
+    d.created_at ? ['Emitido', `${fmtDateTime(d.created_at)}${d.created_by ? ' · ' + profName(d.created_by) : ''}`] : null,
+    d.enviado_at ? ['Compartido con el líder', `${fmtDateTime(d.enviado_at)} · ${responsable}`] : null,
     d.entregado_at ? [d.estado === 'negativa' ? 'Negativa registrada' : 'Firmado', `${fmtDateTime(d.entregado_at)} · ${profName(d.entregado_by)}`] : null,
     d.entrega_nota ? ['Nota de entrega', d.entrega_nota] : null,
     d.baja_aplicada ? ['Baja', 'Aplicada automáticamente en Personal'] : null,
@@ -5713,25 +6852,26 @@ async function openDocument(id) {
   const body = `<div class="row">${docBadge(d.estado)}<span class="badge ${docTipoBadge(t)}">${esc(t.label)}</span><span class="mono small muted">${esc(docFolio(d))}</span></div>
     <div class="kv">${kv.map(([k, v]) => `<span>${esc(k)}</span><span>${esc(v)}</span>`).join('')}</div>
     ${d.firmado_path ? `<a class="evid-item" id="docfile" target="_blank" rel="noopener" aria-disabled="true"><span class="fic">${fileIcon(d.firmado_tipo)}</span><span class="grow"><b>Copia firmada</b><span class="small muted">${esc(d.firmado_nombre || '')}</span></span><span class="go" aria-hidden="true">↗</span></a>` : ''}
-    ${d.estado === 'emitido' && DOC_BAJA.includes(d.tipo) && is('developer') ? `<div class="notice n-warn">Al registrar ${d.tipo === 'rescision' ? 'la firma o la negativa de firma' : 'la firma'}, la persona pasa a <b>Baja</b> en Personal con fecha ${fmtDate(d.datos.fecha_efectiva)} y sale del pase de lista.</div>` : ''}
-    ${canDeliver && d.estado === 'con_lider' ? '<div class="notice n-info">Toca <b>Compartir PDF</b> para mandarlo por WhatsApp, a la impresora o guardarlo en el teléfono. Cuando esté firmado, toca <b>Registrar entrega</b> y sube la foto.</div>' : ''}
+    ${DOC_BAJA.includes(d.tipo) && ['emitido', 'con_lider'].includes(d.estado) ? '<div class="notice n-info">Emitir este documento no da de baja a la persona. La baja se registra aparte, en su ficha.</div>' : ''}
+    ${cm ? convenioMontoHtml(cm) : ''}
     <div class="docframe">${docHtml(d, extra)}</div>`;
   const reload = () => { if (S.view === 'documentos') viewDocumentos().catch(() => {}); };
   let pdfP = null;
   const getPdf = () => (pdfP = pdfP || docPdfFile(d, extra).catch((e) => { pdfP = null; throw e; }));
-  const actions = [{ label: 'Compartir PDF', cls: canDeliver && d.estado === 'con_lider' ? 'primary' : '', run: async () => { await shareDoc(d, extra, getPdf); return false; } },
+  const actions = [{ label: 'Compartir PDF', cls: 'primary', run: async () => { await shareDoc(d, extra, getPdf); return false; } },
     { label: 'Imprimir', run: () => { printDoc(d, extra); return false; } }];
   const cst = DOC_CONST.includes(d.tipo) && canDocConst(d.area_id);
   if ((is('developer') || fin || cst) && d.estado === 'emitido') {
     actions.push({ label: 'Editar', run: async () => { if (DOC_FIN.includes(d.tipo)) { setTimeout(() => finDocForm({ tipo: d.tipo, employee: { id: d.employee_id }, existing: d }), 0); return; } const [e] = await db('employees').eq('id', d.employee_id).get(); setTimeout(() => docForm({ tipo: d.tipo, employee: e, existing: d }), 0); } });
-    if (DOC_LIDER.includes(d.tipo)) actions.push({ label: 'Enviar al líder', cls: 'primary', run: async () => {
-      if (!(await confirmBox('Enviar al líder', `El documento aparecerá a <b>${esc(responsable)}</b> para imprimirlo, entregarlo y subir la copia firmada.`, { okLabel: 'Enviar' }))) return false;
-      await mustUpdate(db('documents').eq('id', d.id).update({ estado: 'con_lider' }), 'el documento'); toast('Enviado al líder'); reload(); setTimeout(() => openDocument(d.id), 0);
+    if (DOC_LIDER.includes(d.tipo)) actions.push({ label: 'Compartir con el líder', run: async () => {
+      if (!(await confirmBox('Compartir con el líder', `<b>${esc(responsable)}</b> podrá ver, imprimir y entregar el documento. No tiene que devolver ni subir nada.`, { okLabel: 'Compartir' }))) return false;
+      await mustUpdate(db('documents').eq('id', d.id).update({ estado: 'con_lider' }), 'el documento'); toast('Compartido con el líder'); reload(); setTimeout(() => openDocument(d.id), 0);
     } });
   }
-  if ((is('developer') && d.estado === 'emitido' && d.tipo !== 'constancia_baja' && !DOC_CONST.includes(d.tipo)) || canDeliver) actions.push({ label: d.estado === 'con_lider' ? 'Registrar entrega' : 'Registrar firma', cls: d.estado === 'emitido' && DOC_LIDER.includes(d.tipo) ? '' : 'primary', run: () => { setTimeout(() => deliveryForm(d), 0); } });
-  if (is('developer') && d.tipo === 'constancia_baja' && d.estado === 'emitido') actions.push({ label: 'Marcar firmada', cls: 'primary', run: () => { setTimeout(() => deliveryForm(d), 0); } });
-  if (is('developer') && DOC_BAJA.includes(d.tipo) && ['firmado', 'negativa'].includes(d.estado)) actions.push({ label: 'Constancia de baja', run: async () => { const [e] = await db('employees').eq('id', d.employee_id).get(); setTimeout(() => docForm({ tipo: 'constancia_baja', employee: e }), 0); } });
+  const ficha = async () => (await db('employees').eq('id', d.employee_id).get())[0];
+  if (is('developer') && DOC_BAJA.includes(d.tipo) && ['emitido', 'con_lider'].includes(d.estado)) actions.push({ label: 'Registrar la baja…', run: async () => { const e = await ficha(); if (!e || e.status !== 'activo') throw new Error('La persona ya no está activa.');
+    setTimeout(() => bajaForm(e, null, { fecha: (d.datos || {}).fecha_efectiva, motivo: { renuncia: SALIDAS[0], rescision: SALIDAS[1], convenio: SALIDAS[2] }[d.tipo], done: () => openDocument(d.id) }), 0); } });
+  if (is('developer') && DOC_BAJA.includes(d.tipo) && d.estado !== 'anulado') actions.push({ label: 'Constancia de baja', run: async () => { const e = await ficha(); if (!e || e.status !== 'baja') throw new Error('Primero registra la baja en su ficha.'); setTimeout(() => docForm({ tipo: 'constancia_baja', employee: e }), 0); } });
   if ((is('developer') || fin || cst) && d.estado !== 'anulado') actions.push({ label: 'Anular', cls: 'danger', run: () => { setTimeout(() => simpleCaseAction('Anular ' + docFolio(d), [{ k: 'm', label: 'Motivo de la anulación', type: 'textarea', req: true, full: true }],
     async (v) => { await mustUpdate(db('documents').eq('id', d.id).update({ estado: 'anulado', anulado_motivo: v.m }), 'el documento'); }, () => { reload(); setTimeout(() => openDocument(d.id), 0); },
     d.baja_aplicada ? 'La baja ya se aplicó en Personal; anular el documento no la revierte.' : 'El documento queda visible como anulado; no se borra.'), 0); } });
@@ -5739,45 +6879,9 @@ async function openDocument(id) {
   if (d.case_id && is('developer', 'director', 'rh_general', 'rh_area', 'supervisor')) actions.push({ label: 'Ver caso', run: () => { setTimeout(() => openCase(d.case_id), 0); } });
   const m = modal({ title: `${t.label} · ${s.nombre || ''}`, body, actions, wide: true });
   setTimeout(() => { if (document.body.contains(m.el)) getPdf().catch(() => {}); }, 250); // el PDF queda listo para compartir al instante
+  $$('[data-cm]', m.el).forEach((b) => b.onclick = () => convenioMontoForm(d.id, b.dataset.cm, cm, () => { m.close(); openDocument(d.id); }));
   const a = $('#docfile', m.el);
   if (a) docFileUrl(d.firmado_path).then((u) => { a.href = u; a.removeAttribute('aria-disabled'); }).catch((e) => { a.classList.add('err'); a.title = e.message; });
-}
-
-// Registrar entrega: copia firmada (foto o PDF) o negativa de firma
-function deliveryForm(d) {
-  const canRefuse = DOC_LIDER.includes(d.tipo) || d.tipo === 'rescision';   // contratación y bajas firmadas: sin negativa
-  const needsFile = d.tipo !== 'constancia_baja';   // en la constancia el archivo es opcional
-  const fb = fileBox('docsign', { title: 'Copia firmada', label: 'Tomar foto o elegir archivo', hint: 'Foto clara de la hoja firmada o PDF escaneado · hasta 10 MB', accept: 'image/*,application/pdf', ok: (f) => /^image\/|^application\/pdf$/.test(mimeOf(f)), max: 1 });
-  const m = modal({ title: `${d.estado === 'con_lider' ? 'Entrega' : 'Firma'} · ${docFolio(d)} · ${(d.snapshot || {}).nombre || ''}`,
-    body: `${canRefuse ? `<div class="seg" role="group" aria-label="Resultado" style="margin-bottom:10px"><button type="button" data-res="firmado" class="on">Firmó</button><button type="button" data-res="negativa">Se negó a firmar</button></div>` : ''}
-      <div id="r_firmado">${needsFile ? fb.html : '<div class="notice n-info">La constancia es un documento interno: puedes marcarla como firmada sin archivo, o subir aquí la copia firmada si la tienes.</div>' + fb.html}</div>
-      <div id="r_negativa" hidden>${fieldsHtml([{ k: 'nota', label: 'Cómo ocurrió y quiénes estuvieron presentes', type: 'textarea', req: true, full: true, hint: 'Ej. "Se le leyó el acta el 06/10 a las 10:30; se negó a firmar. Presentes: TL Juan Pérez y Sup. Ana Ruiz."' }])}</div>
-      ${DOC_BAJA.includes(d.tipo) ? `<div class="notice n-warn" style="margin-top:10px">Al confirmar, la persona pasa a Baja con fecha ${fmtDate(d.datos.fecha_efectiva)}.</div>` : ''}`,
-    actions: [{ label: 'Cancelar' }, { label: 'Confirmar', cls: 'primary', run: async ({ el, btn }) => {
-      const res = ($('[data-res].on', el) || { dataset: { res: 'firmado' } }).dataset.res;
-      if (res === 'negativa') {
-        const v = readFields(el, [{ k: 'nota', label: 'Cómo ocurrió y quiénes estuvieron presentes', req: true }]);
-        await rpc('doc_entrega', { p_id: d.id, p_resultado: 'negativa', p_path: null, p_nombre: null, p_tipo: null, p_nota: v.nota });
-      } else if (!needsFile && !fb.files.length) {
-        await mustUpdate(db('documents').eq('id', d.id).update({ estado: 'firmado' }), 'el documento');
-      } else {
-        const f = fb.files[0]; if (!f) throw new Error('Sube la foto o PDF de la hoja firmada.');
-        const ext = (f.name.match(/\.([a-z0-9]{1,6})$/i) || [])[1];
-        const key = `${d.id}/${newId()}${ext ? '.' + ext.toLowerCase() : ''}`;
-        btn.textContent = 'Subiendo…';
-        try { await storageUpload(DOC_BUCKET, key, f); } finally { btn.textContent = 'Confirmar'; }
-        await rpc('doc_entrega', { p_id: d.id, p_resultado: 'firmado', p_path: key, p_nombre: f.name.slice(0, 200), p_tipo: mimeOf(f), p_nota: null });
-      }
-      toast(res === 'negativa' ? 'Negativa registrada' : DOC_BAJA.includes(d.tipo) ? 'Firmado · baja aplicada' : 'Entrega registrada');
-      if (S.view === 'documentos') viewDocumentos().catch(() => {});
-      refreshDocBadge();
-      setTimeout(() => openDocument(d.id), 0);
-    } }] });
-  fb.wire(m.el);
-  $$('[data-res]', m.el).forEach((b) => b.onclick = () => {
-    $$('[data-res]', m.el).forEach((x) => x.classList.toggle('on', x === b));
-    $('#r_firmado', m.el).hidden = b.dataset.res !== 'firmado'; $('#r_negativa', m.el).hidden = b.dataset.res !== 'negativa';
-  });
 }
 
 // Documentos en la ficha del trabajador y en el caso
@@ -6182,15 +7286,15 @@ async function openCandidato(id) {
     ['Registró', `${profName(c.created_by)} · ${fmtDateTime(c.created_at)}`]].filter((r) => r[1]);
   const hoja = c.hoja_at ? [['RFC', c.rfc], ['NSS', c.nss], ['Nacimiento', fmtDate(c.fecha_nacimiento)], ['Domicilio', c.domicilio], ['Contacto de emergencia', c.contacto_emergencia], ['Llenó', `${profName(c.hoja_por)} · ${fmtDateTime(c.hoja_at)}`]].filter((r) => r[1]) : null;
   const contratados = docs.filter((d) => DOC_CONTRATA.includes(d.tipo));
-  const firm = contratados.filter((d) => d.estado === 'firmado').length;
+  const emit = DOC_CONTRATA.filter((t) => contratados.some((d) => d.tipo === t && d.estado !== 'anulado')).length;
   const body = `<div class="row">${etapaBadge(c.etapa)}${c.alerta ? '<span class="badge b-bad">No recontratable</span>' : ''}<span class="mono small muted">#${c.folio}</span></div>
     ${c.alerta ? `<div class="notice n-bad"><b>Coincide con una baja no recontratable:</b> ${esc(c.alerta)}. Solo Daniel puede contratarlo.</div>` : ''}
     <div class="kv">${kv.map(([k, v]) => `<span>${esc(k)}</span><span>${esc(v)}</span>`).join('')}</div>
     ${c.cv_path ? `<a class="evid-item" id="cvlink" target="_blank" rel="noopener" aria-disabled="true"><span class="fic">CV</span><span class="grow"><b>CV / solicitud</b><span class="small muted">${esc(c.cv_nombre || '')}</span></span><span class="go" aria-hidden="true">↗</span></a>` : ''}
     ${['seleccionado', 'asignado'].includes(c.etapa) ? `<section class="fbox"><header>Hoja de datos para el alta ${c.hoja_at ? '<span class="badge b-ok">Completa</span>' : '<span class="badge b-warn">Pendiente</span>'}</header>
       <div class="fbody">${hoja ? `<div class="kv">${hoja.map(([k, v]) => `<span>${esc(k)}</span><span>${esc(v)}</span>`).join('')}</div>` : '<span class="small muted">Sin hoja de datos puedes contratar con datos mínimos (nombre y teléfono) y completarla después en Personal. Si no se presenta, márcalo como "Sin hoja de datos".</span>'}</div></section>` : ''}
-    ${c.etapa === 'asignado' ? `<section class="fbox"><header>Contratación · ${esc(CONTRATOS[c.contrato_tipo] || '')} · ${firm}/3 firmados</header><div class="fbody">
-      <div class="small muted" style="margin-bottom:8px">Ingreso ${fmtDate(c.fecha_ingreso)} · asignado a ${esc(profName(c.supervisor_id))} · alta en Personal: ${emp ? STATUS[emp.status][0] : '—'}${firm < 3 ? '. Imprime los 3 documentos, recaba firmas y sube cada uno firmado; Daniel acepta el alta cuando estén los 3.' : ''}</div>
+    ${c.etapa === 'asignado' ? `<section class="fbox"><header>Contratación · ${esc(CONTRATOS[c.contrato_tipo] || '')} · ${emit}/3 documentos emitidos</header><div class="fbody">
+      <div class="small muted" style="margin-bottom:8px">Ingreso ${fmtDate(c.fecha_ingreso)} · asignado a ${esc(profName(c.supervisor_id))} · alta en Personal: ${emp ? STATUS[emp.status][0] : '—'}${emp && emp.status === 'alta_pendiente' ? '. Puedes imprimir los documentos cuando los necesites; no hay que subir copias firmadas.' : ''}</div>
       ${docListHtml(contratados)}</div></section>` : ''}`;
   const reload = () => { viewReclutamiento().catch(() => {}); };
   const again = () => { reload(); setTimeout(() => openCandidato(id), 0); };
@@ -6293,7 +7397,7 @@ async function asignarForm(cs, done, { minimos = false } = {}) {
     body: `${alert.length ? `<div class="notice n-bad">${alert.map((c) => `<b>${esc(candName(c))}</b>: ${esc(c.alerta)}`).join('<br>')}${is('developer') ? '<br>Puedes continuar bajo tu responsabilidad.' : '<br>Solo Daniel puede contratarlo.'}</div>` : ''}
       <div id="as_area"></div>
       ${sin.length ? `<div class="notice n-warn"><b>Datos mínimos:</b> ${sin.map((c) => esc(candName(c))).join(', ')} ${sin.length === 1 ? 'entra' : 'entran'} con nombre y teléfono y ${sin.length === 1 ? 'queda' : 'quedan'} con "Datos pendientes". RH completa la hoja en Personal (o con el link de registro).</div>` : ''}
-      <div class="notice n-info">Se hará el alta pendiente en Personal con la hoja de datos y se generarán <b>contrato, reglamento interior y acuerdo de confidencialidad</b> para imprimir y firmar. El alta se acepta cuando los 3 estén firmados y subidos.</div>${fieldsHtml(f)}`,
+      <div class="notice n-info">Se hará el alta pendiente en Personal con la hoja de datos y se generarán <b>contrato, reglamento interior y acuerdo de confidencialidad</b>, listos para imprimir. No hay que subir copias firmadas; el alta se acepta en Personal.</div>${fieldsHtml(f)}`,
     actions: [{ label: 'Cancelar' }, { label: 'Contratar', cls: 'primary', run: async ({ el }) => {
       const v = readFields(el, f); const vac = vacs.find((x) => x.id === v.vac);
       if (!vac) throw new Error('Elige la vacante.');
@@ -6306,7 +7410,7 @@ async function asignarForm(cs, done, { minimos = false } = {}) {
       if (misma.length) await mustUpdate(db('candidatos').in('id', misma.map((c) => c.id)).update({ vacante_id: vac.id }), 'el candidato');
       const n = await rpc(sin.length ? 'cand_asignar_minimos' : 'cand_asignar', { p_ids: cs.map((c) => c.id), p_supervisor: sups.length ? v.sup : null, p_fecha_ingreso: v.ing, p_contrato: v.ct });
       RS.sel.clear(); RS.etapa = 'asignado';
-      toast(`${Array.isArray(n) ? n[0] : n} contratado(s) en ${areaName(vac.area_id)} · imprime y sube los documentos firmados`);
+      toast(`${Array.isArray(n) ? n[0] : n} contratado(s) en ${areaName(vac.area_id)} · documentos emitidos, listos para imprimir`);
       (done || (() => viewReclutamiento()))();
     } }] });
   const selV = $('#f_vac', m.el), selS = $('#f_sup', m.el), info = $('#as_area', m.el);
@@ -6682,7 +7786,7 @@ async function viewPrenominaGuia() {
   const cal = `<div class="ad-cal">${DOW.map((d) => `<div class="ex-dow">${d}</div>`).join('')}${'<div></div>'.repeat(pad)}
     ${c.porDia.map((x) => { const dd = det.get(x.d); return `<button type="button" class="ad-day${x.real ? '' : ' fut'}${x.d === c.hoy ? ' hoy' : ''}${x.d === pago ? ' pago' : ''}" data-day="${x.d}">
       <span class="row" style="justify-content:space-between;flex-wrap:nowrap"><b>${Number(x.d.slice(8))}</b>${x.d === pago ? '<span class="pg-pago">PAGO</span>' : c.fest.has(x.d) ? '<span title="Día festivo">★</span>' : x.descanso && x.real ? '<span class="small muted">desc.</span>' : ''}</span>
-      <span class="pg-tags">${tg(x.faltas.length, 'F', 'var(--bad)', 'Faltas')}${tg(dd.retardos.length, 'R', '#b7791f', 'Retardos')}${tg(dd.permisos.length, 'P', 'var(--accent)', 'Permisos')}${tg(dd.vacaciones.length, 'V', '#2f855a', 'Vacaciones')}${tg(x.sinLista.length, 'SL', 'var(--warn)', 'Sin pase de lista')}${tg(x.bajas.length, 'B', '#6b46c1', 'Bajas')}</span>
+      <span class="pg-tags">${tg(x.faltas.length, 'F', 'var(--bad)', 'Faltas')}${tg(dd.retardos.length, 'R', '#b7791f', 'Retardos')}${tg(dd.permisos.length, 'P', 'var(--info)', 'Permisos')}${tg(dd.vacaciones.length, 'V', '#2f855a', 'Vacaciones')}${tg(x.sinLista.length, 'SL', 'var(--warn)', 'Sin pase de lista')}${tg(x.bajas.length, 'B', '#6b46c1', 'Bajas')}</span>
       <span class="ad-a" title="Acumulado: ${esc(money(x.acum))}">Σ ${kMoney(x.acum)}</span></button>`; }).join('')}</div>
     <div class="small muted" style="margin-top:8px">F falta · R retardo · P permiso · V vacaciones · SL sin pase de lista · B baja · Σ acumulado real. Toca un día para ver quién.</div>`;
 
@@ -7147,7 +8251,7 @@ function finiquitoAlertas(f) {
   if (!f.fecha_ingreso) a.push(['bad', 'Sin fecha de ingreso: no se pudo calcular']);
   if (!f.clabe) a.push(['bad', 'Sin CLABE']);
   if (num(f.total) < 0) a.push(['bad', 'Total negativo']);
-  if (f.monto_convenio != null && Math.abs(num(f.monto_convenio) - num(f.total)) >= 1) a.push(['warn', `Convenio firmado por ${money(f.monto_convenio)}`]);
+  if (f.monto_convenio != null && Math.abs(num(f.monto_convenio) - num(f.total)) >= 1) a.push(['warn', `Convenio por ${money(f.monto_convenio)}`]);
   if ((f.ajustados || []).length) a.push(['info', 'Ajustado: ' + f.ajustados.map((k) => FIN_AUTO[k] || k).join(', ')]);
   return a;
 }
@@ -7220,8 +8324,9 @@ async function finiquitoForm(p, f, periodos) {
   const otros = periodos.filter((x) => x.estado === 'borrador' && x.id !== p.id);
   const ro = (fs) => `<div class="kv">${fs.map((x) => `<span>${esc(x.label)}</span><span class="mono">${x.k === 'prima_antig_aplica' ? (f.prima_antig_aplica ? 'Sí se paga' : 'No aplica') : x.type === 'number' ? (x.k === 'salario_diario' || x.k === 'otras_percepciones' || x.k === 'deducciones' ? money(x.val || 0) : num(x.val).toFixed(2)) : esc(x.val || '—')}${aj.has(x.k) ? ' <span class="badge b-acc">ajustado</span>' : ''}</span>`).join('')}</div>`;
   const al = finiquitoAlertas(f);
+  if (f.monto_convenio == null) { const cs = await db('documents').select('id,estado').eq('employee_id', f.employee_id).eq('tipo', 'convenio').get().catch(() => []); if (cs.some((x) => !['anulado', 'firmado'].includes(x.estado))) al.push(['warn', 'Hay un convenio emitido cuyo monto no está autorizado y validado, o falta recalcular']); }
   const body = `<div class="kv"><span>Departamento</span><span>${esc(f.departamento || '—')}</span><span>Ingreso</span><span>${fmtDate(f.fecha_ingreso)}</span><span>Baja</span><span>${fmtDate(f.fecha_baja)}</span>
-      <span>Antigüedad</span><span class="mono">${anios(f.antiguedad_anios)}</span><span>Motivo</span><span>${esc(f.motivo || 'Sin registrar')}</span>${f.monto_convenio != null ? `<span>Convenio firmado</span><span class="mono">${money(f.monto_convenio)}</span>` : ''}</div>
+      <span>Antigüedad</span><span class="mono">${anios(f.antiguedad_anios)}</span><span>Motivo</span><span>${esc(f.motivo || 'Sin registrar')}</span>${f.monto_convenio != null ? `<span>Convenio</span><span class="mono">${money(f.monto_convenio)}</span>` : ''}</div>
     ${al.length ? `<div class="row" style="gap:4px;margin-top:8px">${al.map(([n, t]) => `<span class="badge ${nivelBadge[n]}">${esc(t)}</span>`).join('')}</div>` : ''}
     <div class="notice n-info" style="margin-top:10px">Los días trabajados de la quincena se pagan en su línea de Nómina. El tope de la prima de antigüedad es 2 salarios mínimos (${money(2 * SM_LFT(f.fecha_baja))} diarios).</div>
     <div class="eyebrow" style="margin:14px 0 6px">Cálculo</div>${edit ? fieldsHtml(baseF) : ro(baseF)}
@@ -7520,7 +8625,7 @@ async function viewInformes() {
         <div><h2 style="margin:0">Control de bajas</h2><div class="small muted">Se incorpora automáticamente cada baja aprobada. Los pendientes históricos siguen visibles aunque cambies el periodo. CLABE enmascarada.</div></div>
         <div class="seg" role="tablist">${[['pend', `Con pendientes${nPend ? ' (' + nPend + ')' : ''}`], ['todas', 'Todas'], ['concluidas', 'Concluidas']].map(([k, l]) => `<button type="button" class="${CB.filtro === k ? 'on' : ''}" data-cbf="${k}">${l}</button>`).join('')}</div>
       </div>
-      <div class="notice n-info small" style="margin-bottom:8px">El sistema aún no registra el <b>pago</b> del finiquito (fecha ni confirmación); por eso esa columna aparece como “sin registro”.</div>
+      ${cbRows.some((r) => r.pago_estado === 'sin_registro') ? '<div class="notice n-info small" style="margin-bottom:8px">«Sin registro» en <b>Pago</b> significa que este informe no recibe el dato. El pago se confirma y se consulta en <b>Control de Bajas</b>.</div>' : ''}
       ${rows.length ? `<div class="scrollx"><table class="tbl"><thead><tr><th>Empleado</th><th>Área</th><th>Líder</th><th>Motivo</th><th>Solicitud</th><th>Aprobación</th><th>Baja efectiva</th><th>Documento</th><th>Finiquito</th><th>Pago</th><th>CLABE</th><th>Pendientes</th><th>Estado</th></tr></thead><tbody>${trs}</tbody></table></div>` : '<div class="empty">Sin bajas para este filtro.</div>'}</div>`;
     $$('[data-cbf]', box).forEach((b) => b.onclick = () => { CB.filtro = b.dataset.cbf; renderCB(); });
   }
@@ -7778,7 +8883,7 @@ function finiquitosSheet(p, fins, pagos, netoRef, neto) {
     const r = f0 + i, aj = new Set(f.ajustados || []);
     const notas = [aj.size ? 'Ajustado: ' + [...aj].map((k) => FIN_AUTO[k] || k).join(', ') : '', num(f.vac_pendientes) ? `${num(f.vac_pendientes)} días de vacaciones de años anteriores` : '', num(f.vac_tomadas) ? `${num(f.vac_tomadas)} días ya disfrutados` : '',
       num(f.otras_percepciones) ? `Otras percepciones: ${f.otras_percepciones_concepto}` : '', num(f.deducciones) ? `Deducciones: ${f.deducciones_concepto}` : '', f.prima_antig_aplica ? '' : 'Prima de antigüedad: no aplica',
-      f.monto_convenio != null ? `Convenio firmado: ${money(f.monto_convenio)}` : '', f.notas || ''].filter(Boolean).join(' · ');
+      f.monto_convenio != null ? `Convenio: ${money(f.monto_convenio)}` : '', f.notas || ''].filter(Boolean).join(' · ');
     rows.push([{ v: i + 1, s: XS.int }, { v: f.nombre, s: XS.text }, { v: f.departamento || '', s: XS.text },
       f.fecha_ingreso ? { v: xlDate(f.fecha_ingreso), s: XS.date } : { v: '', s: XS.warn }, { v: xlDate(f.fecha_baja), s: XS.date }, { v: f.motivo || '', s: XS.wrap },
       { v: num(f.antiguedad_anios), s: XS.dec }, { v: num(f.salario_diario), s: aj.has('salario_diario') ? XS.adj : XS.money },
@@ -8075,7 +9180,7 @@ function updateChatBadge(n) {
   CH.unread = n;
 }
 async function refreshChatBadge() {
-  if (!S.me || !VIEWS.chat || !VIEWS.chat.roles.includes(role())) return;
+  if (!S.me || !VIEWS.chat || !VIEWS.chat.roles.includes(role()) || NAV_RETIRADOS.includes('chat')) return;   // sin acceso en el menú no hay contador ni aviso
   try { updateChatBadge(await rpc('chat_no_leidos')); } catch { /* sin conexión */ }
 }
 async function avisoMensaje(n) {
